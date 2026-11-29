@@ -111,7 +111,9 @@ interface StoreDatabase {
   } | null;
 }
 
-const DATA_DIR = path.join(process.cwd(), "data");
+const DATA_DIR = process.env.VERCEL
+  ? path.join("/tmp", "data")
+  : path.join(process.cwd(), "data");
 const STORE_FILE = path.join(DATA_DIR, "store.json");
 
 function loadStore(): StoreDatabase {
@@ -181,12 +183,38 @@ function needsAdminPasswordSetup(): boolean {
   return !ENV_ADMIN_PASSWORD && !storeDb.adminPasswordHash;
 }
 
-// Enforce single-person active admin session (persisted across server restarts until expiry/logout)
-let activeAdminSession: {
-  token: string;
-  adminId: string;
-  expiresAt: number;
-} | null = storeDb.activeAdminSession || null;
+// Stateless HMAC-signed admin tokens so Vercel serverless cold starts preserve active sessions
+function getAdminSigningSecret(): string {
+  return (
+    ENV_ADMIN_PASSWORD ||
+    storeDb.adminPasswordHash ||
+    process.env.RAZORPAY_KEY_SECRET ||
+    "vsanjana-admin-signing-key"
+  );
+}
+
+function signAdminToken(adminId: string, expiresAt: number): string {
+  const payload = `${adminId}:${expiresAt}`;
+  const sig = crypto.createHmac("sha256", getAdminSigningSecret()).update(payload).digest("hex");
+  return Buffer.from(`${payload}:${sig}`).toString("base64url");
+}
+
+function decodeAdminToken(token: string | null): { adminId: string; expiresAt: number } | null {
+  if (!token) return null;
+  try {
+    const decoded = Buffer.from(token, "base64url").toString("utf8");
+    const parts = decoded.split(":");
+    if (parts.length !== 3) return null;
+    const [adminId, expStr] = parts;
+    const expiresAt = Number(expStr);
+    if (!adminId || !Number.isFinite(expiresAt) || expiresAt < Date.now()) return null;
+    const expected = signAdminToken(adminId, expiresAt);
+    if (!safeEqual(token, expected)) return null;
+    return { adminId, expiresAt };
+  } catch {
+    return null;
+  }
+}
 
 // Per-order cooldown map (60 seconds) for customer self-service status email requests
 const customerResendCooldown = new Map<string, number>();
@@ -213,12 +241,7 @@ function extractBearerToken(req: express.Request): string | null {
 }
 
 function isValidAdminToken(token: string | null): boolean {
-  return Boolean(
-    token &&
-      activeAdminSession &&
-      activeAdminSession.expiresAt >= Date.now() &&
-      safeEqual(token, activeAdminSession.token)
-  );
+  return decodeAdminToken(token) !== null;
 }
 
 function cleanEnvSecret(raw: string | undefined): string {
@@ -232,7 +255,6 @@ function getRazorpayCredentials(): {
   mode: "live" | "test" | "unconfigured";
   keyPrefix: string;
 } {
-  // Prefer explicit live env vars if provided; otherwise standard RAZORPAY_KEY_ID / RAZORPAY_KEY_SECRET
   const liveId = cleanEnvSecret(process.env.RAZORPAY_LIVE_KEY_ID);
   const liveSecret = cleanEnvSecret(process.env.RAZORPAY_LIVE_KEY_SECRET);
   const stdId = cleanEnvSecret(process.env.RAZORPAY_KEY_ID);
@@ -356,7 +378,6 @@ function findOrHydrateOrder(orderId: string, snapshot?: Record<string, any>): St
   return hydrated;
 }
 
-// In-memory store of recent Razorpay webhook payment state transitions
 const recentWebhookPaymentUpdates = new Map<
   string,
   { status: string; method?: string; orderId?: string; updatedAt: number }
@@ -728,11 +749,13 @@ async function sendOrderEmailViaServer(params: {
 
 function formatIstTimestamp(isoString: string): string {
   try {
-    return new Date(isoString).toLocaleString("en-IN", {
-      timeZone: "Asia/Kolkata",
-      dateStyle: "medium",
-      timeStyle: "short",
-    }) + " IST";
+    return (
+      new Date(isoString).toLocaleString("en-IN", {
+        timeZone: "Asia/Kolkata",
+        dateStyle: "medium",
+        timeStyle: "short",
+      }) + " IST"
+    );
   } catch {
     return isoString;
   }
@@ -1110,958 +1133,852 @@ async function pushOrdersToSheetWebhook(orders: StoredOrder[]): Promise<{
   }
 }
 
-async function startServer() {
-  const app = express();
-  const PORT = Number(process.env.PORT) || 3000;
+// --- Express Application Setup (Shared by Vercel Serverless & Local Server) ---
+const app = express();
 
-  app.set("trust proxy", 1);
+app.set("trust proxy", 1);
 
-  app.use(
-    express.json({
-      limit: "16mb",
-      verify: (req: express.Request & { rawBody?: Buffer }, _res, buf) => {
-        req.rawBody = buf;
-      },
-    })
+app.use(
+  express.json({
+    limit: "16mb",
+    verify: (req: express.Request & { rawBody?: Buffer }, _res, buf) => {
+      req.rawBody = buf;
+    },
+  })
+);
+
+app.get("/api/health", (_req, res) => {
+  const rzpCfg = getRazorpayCredentials();
+  return res.json({
+    ok: true,
+    env: process.env.NODE_ENV || "development",
+    razorpayConfigured: rzpCfg.configured,
+    razorpayMode: rzpCfg.mode,
+  });
+});
+
+// --- Single-Person Admin Portal Auth Endpoints ---
+app.get("/api/admin/auth-status", (_req, res) => {
+  return res.json({
+    needsSetup: needsAdminPasswordSetup(),
+    adminIdHint: ADMIN_ID,
+  });
+});
+
+app.post("/api/admin/setup", (req, res) => {
+  if (!needsAdminPasswordSetup()) {
+    return res.status(403).json({
+      error: "Admin password is already configured. Please sign in normally.",
+    });
+  }
+
+  const adminId = String(req.body?.adminId || "").trim();
+  const password = String(req.body?.password || "");
+
+  if (!adminId || !safeEqual(adminId, ADMIN_ID)) {
+    return res.status(400).json({ error: `Admin ID must be "${ADMIN_ID}".` });
+  }
+  if (password.length < 8 || password.length > 128) {
+    return res
+      .status(400)
+      .json({ error: "Please choose an Admin Password between 8 and 128 characters." });
+  }
+
+  storeDb.adminPasswordHash = hashPassword(password);
+  saveStore();
+
+  const expiresAt = Date.now() + 1000 * 60 * 60 * 8;
+  const token = signAdminToken(ADMIN_ID, expiresAt);
+
+  return res.json({
+    token,
+    adminId: ADMIN_ID,
+    expiresAt,
+  });
+});
+
+app.post("/api/admin/login", (req, res) => {
+  if (needsAdminPasswordSetup()) {
+    return res.status(409).json({
+      needsSetup: true,
+      error: "No admin password has been claimed yet. Please set your Admin Password first.",
+    });
+  }
+
+  const adminId = String(req.body?.adminId || "").trim();
+  const password = String(req.body?.password || "");
+
+  if (!adminId || !password) {
+    return res.status(400).json({ error: "Admin ID and Password are required." });
+  }
+
+  const idMatches = safeEqual(adminId, ADMIN_ID);
+  const passwordMatches = ENV_ADMIN_PASSWORD
+    ? safeEqual(password, ENV_ADMIN_PASSWORD)
+    : Boolean(storeDb.adminPasswordHash && verifyHashedPassword(password, storeDb.adminPasswordHash));
+
+  if (!idMatches || !passwordMatches) {
+    return res.status(401).json({ error: "Invalid Admin ID or Password." });
+  }
+
+  const expiresAt = Date.now() + 1000 * 60 * 60 * 8;
+  const token = signAdminToken(ADMIN_ID, expiresAt);
+
+  return res.json({
+    token,
+    adminId: ADMIN_ID,
+    expiresAt,
+  });
+});
+
+app.get("/api/admin/verify", (req, res) => {
+  const token = extractBearerToken(req);
+  const decoded = decodeAdminToken(token);
+  if (!decoded) {
+    return res.status(401).json({ valid: false });
+  }
+
+  return res.json({
+    valid: true,
+    adminId: decoded.adminId,
+    expiresAt: decoded.expiresAt,
+  });
+});
+
+app.post("/api/admin/logout", (_req, res) => {
+  return res.json({ success: true });
+});
+
+// --- Public Customer Orders & Activity Endpoints ---
+app.get("/api/orders", (req, res) => {
+  const emailParam = String(req.query.email || "").trim().toLowerCase();
+  const orderIdsParam = String(req.query.orderIds || "").trim();
+  const requestedIds = new Set(
+    orderIdsParam
+      .split(",")
+      .map((id) => id.trim())
+      .filter(Boolean)
   );
 
-  app.get("/api/health", (_req, res) => {
-    const rzpCfg = getRazorpayCredentials();
-    return res.json({
-      ok: true,
-      env: process.env.NODE_ENV || "development",
-      razorpayConfigured: rzpCfg.configured,
-      razorpayMode: rzpCfg.mode,
-    });
-  });
+  if (!emailParam && requestedIds.size === 0) {
+    return res.json({ orders: [] });
+  }
 
-  // --- Single-Person Admin Portal Auth Endpoints ---
-  app.get("/api/admin/auth-status", (_req, res) => {
-    return res.json({
-      needsSetup: needsAdminPasswordSetup(),
-      adminIdHint: ADMIN_ID,
-    });
-  });
+  const matched = storeDb.orders
+    .filter((o) => {
+      if (emailParam && o.buyerEmail.toLowerCase() === emailParam) return true;
+      if (requestedIds.size > 0 && requestedIds.has(o.orderId)) return true;
+      return false;
+    })
+    .sort((a, b) => new Date(b.createdAtIso).getTime() - new Date(a.createdAtIso).getTime());
 
-  // One-time first-run admin password claim (locked permanently once claimed or when ADMIN_PASSWORD env is set)
-  app.post("/api/admin/setup", (req, res) => {
-    if (!needsAdminPasswordSetup()) {
-      return res.status(403).json({
-        error: "Admin password is already configured. Please sign in normally.",
+  return res.json({ orders: matched });
+});
+
+app.post("/api/orders/:orderId/request-status-email", async (req, res) => {
+  try {
+    const orderId = sanitizeStr(req.params.orderId, 128);
+    const suppliedEmail = sanitizeEmail(req.body?.email);
+    if (!orderId || !suppliedEmail) {
+      return res.status(400).json({ error: "Valid order ID and order email are required." });
+    }
+
+    const order = storeDb.orders.find((o) => o.orderId === orderId);
+    if (!order || order.buyerEmail.toLowerCase() !== suppliedEmail.toLowerCase()) {
+      return res.status(404).json({ error: "Order not found for that email address." });
+    }
+
+    const lastSentAt = customerResendCooldown.get(orderId) || 0;
+    const elapsedMs = Date.now() - lastSentAt;
+    if (elapsedMs < 60_000) {
+      const waitSec = Math.ceil((60_000 - elapsedMs) / 1000);
+      return res.status(429).json({
+        error: `Please wait ${waitSec}s before requesting another status email for this order.`,
       });
     }
 
-    const adminId = String(req.body?.adminId || "").trim();
-    const password = String(req.body?.password || "");
-
-    if (!adminId || !safeEqual(adminId, ADMIN_ID)) {
-      return res.status(400).json({ error: `Admin ID must be "${ADMIN_ID}".` });
-    }
-    if (password.length < 8 || password.length > 128) {
-      return res
-        .status(400)
-        .json({ error: "Please choose an Admin Password between 8 and 128 characters." });
-    }
-
-    storeDb.adminPasswordHash = hashPassword(password);
-    saveStore();
-
-    const token = crypto.randomBytes(32).toString("hex");
-    activeAdminSession = {
-      token,
-      adminId: ADMIN_ID,
-      expiresAt: Date.now() + 1000 * 60 * 60 * 8,
-    };
-
-    return res.json({
-      token,
-      adminId: ADMIN_ID,
-      expiresAt: activeAdminSession.expiresAt,
+    const currentStatus = (order.fulfillmentStatus || "CONFIRMED").toUpperCase();
+    const emailResult = await sendOrderEmailViaServer({
+      orderId: order.orderId,
+      buyerName: order.buyerName,
+      buyerEmail: order.buyerEmail,
+      shippingAddress: order.shippingAddress,
+      bookSummary: order.bookSummary,
+      totalAmount: formatRupees(order.totalCents),
+      razorpayPaymentId: order.razorpayPaymentId,
+      paymentStatus: order.paymentStatus,
+      orderStatus: currentStatus,
+      statusNote: order.statusNote,
+      isStatusUpdate: currentStatus !== "CONFIRMED",
     });
-  });
 
-  app.post("/api/admin/login", (req, res) => {
-    if (needsAdminPasswordSetup()) {
-      return res.status(409).json({
-        needsSetup: true,
-        error: "No admin password has been claimed yet. Please set your Admin Password first.",
-      });
-    }
-
-    const adminId = String(req.body?.adminId || "").trim();
-    const password = String(req.body?.password || "");
-
-    if (!adminId || !password) {
-      return res.status(400).json({ error: "Admin ID and Password are required." });
-    }
-
-    const idMatches = safeEqual(adminId, ADMIN_ID);
-    const passwordMatches = ENV_ADMIN_PASSWORD
-      ? safeEqual(password, ENV_ADMIN_PASSWORD)
-      : Boolean(storeDb.adminPasswordHash && verifyHashedPassword(password, storeDb.adminPasswordHash));
-
-    if (!idMatches || !passwordMatches) {
-      return res.status(401).json({ error: "Invalid Admin ID or Password." });
-    }
-
-    const token = crypto.randomBytes(32).toString("hex");
-    activeAdminSession = {
-      token,
-      adminId: ADMIN_ID,
-      expiresAt: Date.now() + 1000 * 60 * 60 * 8,
-    };
-    storeDb.activeAdminSession = activeAdminSession;
-    saveStore();
-
-    return res.json({
-      token,
-      adminId: ADMIN_ID,
-      expiresAt: activeAdminSession.expiresAt,
-    });
-  });
-
-  app.get("/api/admin/verify", (req, res) => {
-    const token = extractBearerToken(req);
-    if (!isValidAdminToken(token)) {
-      return res.status(401).json({ valid: false });
-    }
-
-    return res.json({
-      valid: true,
-      adminId: activeAdminSession!.adminId,
-      expiresAt: activeAdminSession!.expiresAt,
-    });
-  });
-
-  app.post("/api/admin/logout", (req, res) => {
-    const token = extractBearerToken(req);
-    if (token && activeAdminSession && safeEqual(token, activeAdminSession.token)) {
-      activeAdminSession = null;
-      storeDb.activeAdminSession = null;
+    if (emailResult.sent) {
+      customerResendCooldown.set(orderId, Date.now());
+      order.lastEmailedStatus = currentStatus;
+      order.lastEmailedAtIso = new Date().toISOString();
+      appendOrderHistory(order, currentStatus, order.statusNote, true);
       saveStore();
     }
-    return res.json({ success: true });
-  });
 
-  // --- Public Customer Orders & Activity Endpoints ---
-  app.get("/api/orders", (req, res) => {
-    const emailParam = String(req.query.email || "").trim().toLowerCase();
-    const orderIdsParam = String(req.query.orderIds || "").trim();
-    const requestedIds = new Set(
-      orderIdsParam
-        .split(",")
-        .map((id) => id.trim())
-        .filter(Boolean)
-    );
+    return res.json({
+      sent: emailResult.sent,
+      configured: emailResult.configured,
+      message: emailResult.sent
+        ? `Current order status (${currentStatus}) has been emailed to ${order.buyerEmail}.`
+        : "Automated email delivery is not yet enabled by the store admin. Your live order status is shown above.",
+      order,
+    });
+  } catch (err: any) {
+    console.error("Customer status email request error:", err);
+    return res.status(500).json({
+      sent: false,
+      error: err?.message || "Unable to send order status email right now.",
+    });
+  }
+});
 
-    if (!emailParam && requestedIds.size === 0) {
-      return res.json({ orders: [] });
-    }
-
-    const matched = storeDb.orders
-      .filter((o) => {
-        if (emailParam && o.buyerEmail.toLowerCase() === emailParam) return true;
-        if (requestedIds.size > 0 && requestedIds.has(o.orderId)) return true;
-        return false;
-      })
-      .sort((a, b) => new Date(b.createdAtIso).getTime() - new Date(a.createdAtIso).getTime());
-
-    return res.json({ orders: matched });
-  });
-
-  // Customer self-service: request a fresh copy of their order status email (strictly to the order's recorded buyerEmail)
-  app.post("/api/orders/:orderId/request-status-email", async (req, res) => {
-    try {
-      const orderId = sanitizeStr(req.params.orderId, 128);
-      const suppliedEmail = sanitizeEmail(req.body?.email);
-      if (!orderId || !suppliedEmail) {
-        return res.status(400).json({ error: "Valid order ID and order email are required." });
-      }
-
-      const order = storeDb.orders.find((o) => o.orderId === orderId);
-      if (!order || order.buyerEmail.toLowerCase() !== suppliedEmail.toLowerCase()) {
-        return res.status(404).json({ error: "Order not found for that email address." });
-      }
-
-      const lastSentAt = customerResendCooldown.get(orderId) || 0;
-      const elapsedMs = Date.now() - lastSentAt;
-      if (elapsedMs < 60_000) {
-        const waitSec = Math.ceil((60_000 - elapsedMs) / 1000);
-        return res.status(429).json({
-          error: `Please wait ${waitSec}s before requesting another status email for this order.`,
-        });
-      }
-
-      const currentStatus = (order.fulfillmentStatus || "CONFIRMED").toUpperCase();
-      const emailResult = await sendOrderEmailViaServer({
-        orderId: order.orderId,
-        buyerName: order.buyerName,
-        buyerEmail: order.buyerEmail,
-        shippingAddress: order.shippingAddress,
-        bookSummary: order.bookSummary,
-        totalAmount: formatRupees(order.totalCents),
-        razorpayPaymentId: order.razorpayPaymentId,
-        paymentStatus: order.paymentStatus,
-        orderStatus: currentStatus,
-        statusNote: order.statusNote,
-        isStatusUpdate: currentStatus !== "CONFIRMED",
-      });
-
-      if (emailResult.sent) {
-        customerResendCooldown.set(orderId, Date.now());
-        order.lastEmailedStatus = currentStatus;
-        order.lastEmailedAtIso = new Date().toISOString();
-        appendOrderHistory(order, currentStatus, order.statusNote, true);
-        saveStore();
-      }
-
-      return res.json({
-        sent: emailResult.sent,
-        configured: emailResult.configured,
-        message: emailResult.sent
-          ? `Current order status (${currentStatus}) has been emailed to ${order.buyerEmail}.`
-          : "Automated email delivery is not yet enabled by the store admin. Your live order status is shown above.",
-        order,
-      });
-    } catch (err: any) {
-      console.error("Customer status email request error:", err);
-      return res.status(500).json({
-        sent: false,
-        error: err?.message || "Unable to send order status email right now.",
-      });
-    }
-  });
-
-  app.post("/api/activity", (req, res) => {
-    const rawEvent = String(req.body?.eventType || "").trim();
-    if (
-      rawEvent !== "ADD_TO_CART" &&
-      rawEvent !== "UPDATE_CART" &&
-      rawEvent !== "REMOVE_FROM_CART"
-    ) {
-      return res.status(400).json({ error: "Unsupported activity eventType." });
-    }
-
-    const record: StoredActivityRecord = {
-      activityId: `act_${Date.now()}_${crypto.randomBytes(3).toString("hex")}`,
-      userId: sanitizeStr(req.body?.userId, 128, "guest"),
-      eventType: rawEvent,
-      userName: sanitizeStr(req.body?.userName, 120, "Guest Visitor"),
-      userEmail: sanitizeStr(req.body?.userEmail, 200, "—"),
-      bookTitle: sanitizeStr(req.body?.bookTitle, 120, "Book"),
-      quantity: Math.max(0, Math.min(99, Math.round(Number(req.body?.quantity || 0)))),
-      originalPrice: sanitizeStr(req.body?.originalPrice, 32, "₹399"),
-      discountedPrice: sanitizeStr(req.body?.discountedPrice, 32, "₹199"),
-      totalAmount: sanitizeStr(req.body?.totalAmount, 32, "—"),
-      shippingAddress: "—",
-      orderId: "",
-      status: sanitizeStr(req.body?.status, 40, "RECORDED"),
-      syncedToSheet: false,
-      createdAtIso: new Date().toISOString(),
-    };
-
-    storeDb.activityLogs.unshift(record);
-    if (storeDb.activityLogs.length > 500) {
-      storeDb.activityLogs = storeDb.activityLogs.slice(0, 500);
-    }
-    saveStore();
-    return res.json({ record });
-  });
-
-  // Pending checkout metadata cache keyed by razorpayOrderId so payments can be finalized
-  // reliably even if Razorpay iframe JS handler is interrupted by UPI QR / app redirects.
-  const pendingRazorpayCheckouts = new Map<
-    string,
-    {
-      items: Array<{ bookId: string; quantity: number }>;
-      buyerName: string;
-      buyerEmail: string;
-      buyerPhone?: string;
-      shippingAddress: string;
-      createdAtMs: number;
-    }
-  >();
-
-  async function ensureCapturedRazorpayPayment(paymentData: any, authHeader: string): Promise<any> {
-    if (paymentData?.status === "authorized" && typeof paymentData.amount === "number") {
-      try {
-        const captureRes = await fetch(
-          `https://api.razorpay.com/v1/payments/${encodeURIComponent(String(paymentData.id))}/capture`,
-          {
-            method: "POST",
-            headers: {
-              Authorization: authHeader,
-              "Content-Type": "application/json",
-            },
-            body: JSON.stringify({
-              amount: paymentData.amount,
-              currency: paymentData.currency || "INR",
-            }),
-          }
-        );
-        if (captureRes.ok) {
-          const captured = await captureRes.json().catch(() => null);
-          if (captured && captured.status) {
-            return captured;
-          }
-        }
-      } catch (captureErr) {
-        console.warn("Razorpay capture attempt failed:", captureErr);
-      }
-    }
-    return paymentData;
+app.post("/api/activity", (req, res) => {
+  const rawEvent = String(req.body?.eventType || "").trim();
+  if (
+    rawEvent !== "ADD_TO_CART" &&
+    rawEvent !== "UPDATE_CART" &&
+    rawEvent !== "REMOVE_FROM_CART"
+  ) {
+    return res.status(400).json({ error: "Unsupported activity eventType." });
   }
 
-  function parseCompactItems(rawCompact: unknown): Array<{ bookId: string; quantity: number }> {
-    const str = String(rawCompact || "").trim();
-    if (!str) return [];
-    const parsed: Array<{ bookId: string; quantity: number }> = [];
-    for (const part of str.split(",")) {
-      const [idRaw, qtyRaw] = part.split(":");
-      const bookId = sanitizeStr(idRaw, 64);
-      if (!bookId || !SERVER_BOOK_CATALOG[bookId]) continue;
-      const qty = Math.max(1, Math.min(99, Math.round(Number(qtyRaw || 1))));
-      parsed.push({ bookId, quantity: qty });
-    }
-    return parsed;
-  }
+  const record: StoredActivityRecord = {
+    activityId: `act_${Date.now()}_${crypto.randomBytes(3).toString("hex")}`,
+    userId: sanitizeStr(req.body?.userId, 128, "guest"),
+    eventType: rawEvent,
+    userName: sanitizeStr(req.body?.userName, 120, "Guest Visitor"),
+    userEmail: sanitizeStr(req.body?.userEmail, 200, "—"),
+    bookTitle: sanitizeStr(req.body?.bookTitle, 120, "Book"),
+    quantity: Math.max(0, Math.min(99, Math.round(Number(req.body?.quantity || 0)))),
+    originalPrice: sanitizeStr(req.body?.originalPrice, 32, "₹399"),
+    discountedPrice: sanitizeStr(req.body?.discountedPrice, 32, "₹199"),
+    totalAmount: sanitizeStr(req.body?.totalAmount, 32, "—"),
+    shippingAddress: "—",
+    orderId: "",
+    status: sanitizeStr(req.body?.status, 40, "RECORDED"),
+    syncedToSheet: false,
+    createdAtIso: new Date().toISOString(),
+  };
 
-  async function withTimeout<T>(promise: Promise<T>, timeoutMs: number, fallback: T): Promise<T> {
-    let timer: NodeJS.Timeout | undefined;
-    try {
-      return await Promise.race([
-        promise,
-        new Promise<T>((resolve) => {
-          timer = setTimeout(() => resolve(fallback), timeoutMs);
-        }),
-      ]);
-    } finally {
-      if (timer) clearTimeout(timer);
-    }
+  storeDb.activityLogs.unshift(record);
+  if (storeDb.activityLogs.length > 500) {
+    storeDb.activityLogs = storeDb.activityLogs.slice(0, 500);
   }
+  saveStore();
+  return res.json({ record });
+});
 
-  async function recordPaidOrderFromRazorpay(params: {
-    razorpayOrderId: string;
-    razorpayPaymentId: string;
-    paymentStatus: PaymentStatus;
-    paymentMethod?: string;
+const pendingRazorpayCheckouts = new Map<
+  string,
+  {
     items: Array<{ bookId: string; quantity: number }>;
     buyerName: string;
     buyerEmail: string;
     buyerPhone?: string;
     shippingAddress: string;
-    createdAtIso?: string;
-    sendEmails?: boolean;
-  }): Promise<{
-    order: StoredOrder;
-    activityId?: string;
-    emailSent: boolean;
-    emailConfigured: boolean;
-    emailReason?: string;
-    adminNotified: boolean;
-    createdNew: boolean;
-  }> {
-    const existing = storeDb.orders.find(
-      (o) =>
-        (params.razorpayPaymentId && o.razorpayPaymentId === params.razorpayPaymentId) ||
-        (params.razorpayOrderId && o.razorpayOrderId === params.razorpayOrderId)
-    );
-    if (existing) {
-      let updatedExisting = false;
-      if (params.razorpayPaymentId && !existing.razorpayPaymentId) {
-        existing.razorpayPaymentId = params.razorpayPaymentId;
-        updatedExisting = true;
+    createdAtMs: number;
+  }
+>();
+
+async function ensureCapturedRazorpayPayment(paymentData: any, authHeader: string): Promise<any> {
+  if (paymentData?.status === "authorized" && typeof paymentData.amount === "number") {
+    try {
+      const captureRes = await fetch(
+        `https://api.razorpay.com/v1/payments/${encodeURIComponent(String(paymentData.id))}/capture`,
+        {
+          method: "POST",
+          headers: {
+            Authorization: authHeader,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            amount: paymentData.amount,
+            currency: paymentData.currency || "INR",
+          }),
+        }
+      );
+      if (captureRes.ok) {
+        const captured = await captureRes.json().catch(() => null);
+        if (captured && captured.status) {
+          return captured;
+        }
       }
-      if (params.paymentStatus && existing.paymentStatus !== params.paymentStatus) {
-        existing.paymentStatus = params.paymentStatus;
-        updatedExisting = true;
-      }
-      if (params.paymentMethod && !existing.paymentMethod) {
-        existing.paymentMethod = params.paymentMethod;
-        updatedExisting = true;
-      }
-      if (updatedExisting) saveStore();
-      return {
-        order: existing,
-        emailSent: Boolean(existing.lastEmailedStatus),
-        emailConfigured: getEmailTransportConfig().configured,
-        adminNotified: Boolean(existing.adminNotifiedAtIso),
-        createdNew: false,
-      };
+    } catch (captureErr) {
+      console.warn("Razorpay capture attempt failed:", captureErr);
     }
+  }
+  return paymentData;
+}
 
-    const rawItems =
-      Array.isArray(params.items) && params.items.length > 0
-        ? params.items
-        : [{ bookId: "dhruv-tara", quantity: 1 }];
+function parseCompactItems(rawCompact: unknown): Array<{ bookId: string; quantity: number }> {
+  const str = String(rawCompact || "").trim();
+  if (!str) return [];
+  const parsed: Array<{ bookId: string; quantity: number }> = [];
+  for (const part of str.split(",")) {
+    const [idRaw, qtyRaw] = part.split(":");
+    const bookId = sanitizeStr(idRaw, 64);
+    if (!bookId || !SERVER_BOOK_CATALOG[bookId]) continue;
+    const qty = Math.max(1, Math.min(99, Math.round(Number(qtyRaw || 1))));
+    parsed.push({ bookId, quantity: qty });
+  }
+  return parsed;
+}
 
-    let totalItems = 0;
-    let totalCents = 0;
-    const summaryParts: string[] = [];
-    const orderItems: OrderItemDetail[] = [];
+async function withTimeout<T>(promise: Promise<T>, timeoutMs: number, fallback: T): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<T>((resolve) => {
+        timer = setTimeout(() => resolve(fallback), timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
 
-    for (const item of rawItems) {
-      const bookId = sanitizeStr(item?.bookId, 64);
-      const catalogEntry = SERVER_BOOK_CATALOG[bookId];
-      if (!catalogEntry) {
-        throw new Error(`Unknown book item: ${bookId}`);
-      }
-      const qty = Math.max(1, Math.min(99, Math.round(Number(item?.quantity || 1))));
-      const subtotalCents = catalogEntry.pricePaise * qty;
-      totalItems += qty;
-      totalCents += subtotalCents;
-      summaryParts.push(`${catalogEntry.title} x${qty}`);
-      orderItems.push({
-        bookId,
-        title: catalogEntry.title,
-        quantity: qty,
-        unitPriceCents: catalogEntry.pricePaise,
-        subtotalCents,
+async function recordPaidOrderFromRazorpay(params: {
+  razorpayOrderId: string;
+  razorpayPaymentId: string;
+  paymentStatus: PaymentStatus;
+  paymentMethod?: string;
+  items: Array<{ bookId: string; quantity: number }>;
+  buyerName: string;
+  buyerEmail: string;
+  buyerPhone?: string;
+  shippingAddress: string;
+  createdAtIso?: string;
+  sendEmails?: boolean;
+}): Promise<{
+  order: StoredOrder;
+  activityId?: string;
+  emailSent: boolean;
+  emailConfigured: boolean;
+  emailReason?: string;
+  adminNotified: boolean;
+  createdNew: boolean;
+}> {
+  const existing = storeDb.orders.find(
+    (o) =>
+      (params.razorpayPaymentId && o.razorpayPaymentId === params.razorpayPaymentId) ||
+      (params.razorpayOrderId && o.razorpayOrderId === params.razorpayOrderId)
+  );
+  if (existing) {
+    let updatedExisting = false;
+    if (params.razorpayPaymentId && !existing.razorpayPaymentId) {
+      existing.razorpayPaymentId = params.razorpayPaymentId;
+      updatedExisting = true;
+    }
+    if (params.paymentStatus && existing.paymentStatus !== params.paymentStatus) {
+      existing.paymentStatus = params.paymentStatus;
+      updatedExisting = true;
+    }
+    if (params.paymentMethod && !existing.paymentMethod) {
+      existing.paymentMethod = params.paymentMethod;
+      updatedExisting = true;
+    }
+    if (updatedExisting) saveStore();
+    return {
+      order: existing,
+      emailSent: Boolean(existing.lastEmailedStatus),
+      emailConfigured: getEmailTransportConfig().configured,
+      adminNotified: Boolean(existing.adminNotifiedAtIso),
+      createdNew: false,
+    };
+  }
+
+  const rawItems =
+    Array.isArray(params.items) && params.items.length > 0
+      ? params.items
+      : [{ bookId: "dhruv-tara", quantity: 1 }];
+
+  let totalItems = 0;
+  let totalCents = 0;
+  const summaryParts: string[] = [];
+  const orderItems: OrderItemDetail[] = [];
+
+  for (const item of rawItems) {
+    const bookId = sanitizeStr(item?.bookId, 64);
+    const catalogEntry = SERVER_BOOK_CATALOG[bookId];
+    if (!catalogEntry) {
+      throw new Error(`Unknown book item: ${bookId}`);
+    }
+    const qty = Math.max(1, Math.min(99, Math.round(Number(item?.quantity || 1))));
+    const subtotalCents = catalogEntry.pricePaise * qty;
+    totalItems += qty;
+    totalCents += subtotalCents;
+    summaryParts.push(`${catalogEntry.title} x${qty}`);
+    orderItems.push({
+      bookId,
+      title: catalogEntry.title,
+      quantity: qty,
+      unitPriceCents: catalogEntry.pricePaise,
+      subtotalCents,
+    });
+  }
+
+  const buyerName = sanitizeStr(params.buyerName, 120, "Reader");
+  const buyerEmail = sanitizeEmail(params.buyerEmail) || "reader@vsanjana.com";
+  const buyerPhone = sanitizeStr(params.buyerPhone, 20);
+  const rawAddr = sanitizeStr(params.shippingAddress, 500, "Address on file");
+  const shippingAddress = rawAddr.length >= 5 ? rawAddr : "Address on file";
+
+  const orderId = `ord_${Date.now()}_${crypto.randomBytes(3).toString("hex")}`;
+  const activityId = `act_${Date.now()}_${crypto.randomBytes(3).toString("hex")}`;
+  const createdAtIso = params.createdAtIso || new Date().toISOString();
+  const bookSummary = sanitizeStr(summaryParts.join(", "), 300, "Book Order");
+  const totalFormatted = formatRupees(totalCents);
+
+  const newOrder: StoredOrder = {
+    orderId,
+    userId: `reader_${crypto
+      .createHash("sha256")
+      .update(buyerEmail.toLowerCase())
+      .digest("hex")
+      .slice(0, 12)}`,
+    buyerName,
+    buyerEmail,
+    buyerPhone: buyerPhone || undefined,
+    shippingAddress,
+    bookSummary,
+    items: orderItems,
+    totalItems,
+    totalCents,
+    status: "confirmed",
+    paymentProvider: "razorpay",
+    razorpayOrderId: params.razorpayOrderId || undefined,
+    razorpayPaymentId: params.razorpayPaymentId || undefined,
+    paymentStatus: params.paymentStatus,
+    paymentMethod: params.paymentMethod || undefined,
+    fulfillmentStatus: "CONFIRMED",
+    statusHistory: [
+      {
+        status: "CONFIRMED",
+        emailed: false,
+        updatedAtIso: createdAtIso,
+      },
+    ],
+    createdAtIso,
+  };
+
+  const newActivity: StoredActivityRecord = {
+    activityId,
+    userId: newOrder.userId,
+    eventType: "ORDER_PLACED",
+    userName: buyerName,
+    userEmail: buyerEmail,
+    bookTitle: sanitizeStr(bookSummary, 120, "Book Order"),
+    quantity: Math.min(99, totalItems),
+    originalPrice: "₹399",
+    discountedPrice: "₹199",
+    totalAmount: totalFormatted,
+    shippingAddress,
+    orderId,
+    status: formatPaymentActivityStatus(
+      params.paymentStatus,
+      params.razorpayPaymentId,
+      params.paymentMethod
+    ),
+    syncedToSheet: false,
+    createdAtIso,
+  };
+
+  storeDb.orders.unshift(newOrder);
+  storeDb.activityLogs.unshift(newActivity);
+  saveStore();
+  if (params.razorpayOrderId) {
+    pendingRazorpayCheckouts.delete(params.razorpayOrderId);
+  }
+
+  let emailSent = false;
+  let emailConfigured = getEmailTransportConfig().configured;
+  let emailReason: string | undefined;
+  let adminNotified = false;
+
+  if (params.sendEmails !== false && buyerEmail !== "reader@vsanjana.com") {
+    const customerMailPromise = sendOrderEmailViaServer({
+      orderId,
+      buyerName,
+      buyerEmail,
+      shippingAddress,
+      bookSummary,
+      totalAmount: totalFormatted,
+      razorpayPaymentId: params.razorpayPaymentId,
+      paymentStatus: params.paymentStatus,
+      orderStatus: "CONFIRMED",
+      isStatusUpdate: false,
+    })
+      .then((emailResult) => {
+        if (emailResult.sent) {
+          newOrder.lastEmailedStatus = "CONFIRMED";
+          newOrder.lastEmailedAtIso = new Date().toISOString();
+          if (newOrder.statusHistory && newOrder.statusHistory[0]) {
+            newOrder.statusHistory[0].emailed = true;
+          }
+          saveStore();
+        }
+        return emailResult;
+      })
+      .catch((emailErr: any) => {
+        console.error("Automatic confirmation email failed:", emailErr);
+        return {
+          sent: false,
+          configured: getEmailTransportConfig().configured,
+          reason: emailErr?.message || "Email dispatch failed.",
+        };
+      });
+
+    const adminMailPromise = sendAdminOrderAlertViaServer(newOrder)
+      .then((adminResult) => {
+        if (adminResult.sent) {
+          newOrder.adminNotifiedEmail = adminResult.recipient;
+          newOrder.adminNotifiedAtIso = new Date().toISOString();
+          saveStore();
+        }
+        return adminResult;
+      })
+      .catch((adminMailErr) => {
+        console.error("Automatic owner order notification email failed:", adminMailErr);
+        return { sent: false };
+      });
+
+    const [custRes, admRes] = await withTimeout(
+      Promise.all([customerMailPromise, adminMailPromise]),
+      4000,
+      [
+        {
+          sent: false,
+          configured: emailConfigured,
+          reason: "Order confirmation email is dispatching in the background.",
+        },
+        { sent: false },
+      ]
+    );
+
+    emailSent = Boolean(custRes?.sent);
+    emailConfigured = Boolean(custRes?.configured ?? emailConfigured);
+    emailReason = custRes?.reason;
+    adminNotified = Boolean(admRes?.sent);
+  }
+
+  if (storeDb.sheetWebhookUrl) {
+    void pushOrdersToSheetWebhook([newOrder]);
+  }
+
+  return {
+    order: newOrder,
+    activityId,
+    emailSent,
+    emailConfigured,
+    emailReason,
+    adminNotified,
+    createdNew: true,
+  };
+}
+
+app.post("/api/orders", async (req, res) => {
+  try {
+    const { keySecret } = getRazorpayCredentials();
+    const razorpayOrderId = sanitizeStr(req.body?.razorpayOrderId, 128);
+    const razorpayPaymentId = sanitizeStr(req.body?.razorpayPaymentId, 128);
+    const razorpaySignature = sanitizeStr(req.body?.razorpaySignature, 256);
+
+    if (!keySecret || !razorpayOrderId || !razorpayPaymentId || !razorpaySignature) {
+      return res.status(400).json({
+        error: "Verified Razorpay payment details are required to record an order.",
       });
     }
 
-    const buyerName = sanitizeStr(params.buyerName, 120, "Reader");
-    const buyerEmail = sanitizeEmail(params.buyerEmail) || "reader@vsanjana.com";
-    const buyerPhone = sanitizeStr(params.buyerPhone, 20);
-    const rawAddr = sanitizeStr(params.shippingAddress, 500, "Address on file");
-    const shippingAddress = rawAddr.length >= 5 ? rawAddr : "Address on file";
+    const expectedSignature = crypto
+      .createHmac("sha256", keySecret)
+      .update(`${razorpayOrderId}|${razorpayPaymentId}`)
+      .digest("hex");
 
-    const orderId = `ord_${Date.now()}_${crypto.randomBytes(3).toString("hex")}`;
-    const activityId = `act_${Date.now()}_${crypto.randomBytes(3).toString("hex")}`;
-    const createdAtIso = params.createdAtIso || new Date().toISOString();
-    const bookSummary = sanitizeStr(summaryParts.join(", "), 300, "Book Order");
-    const totalFormatted = formatRupees(totalCents);
+    if (!safeEqual(expectedSignature, razorpaySignature)) {
+      return res.status(401).json({ error: "Invalid Razorpay payment signature." });
+    }
 
-    const newOrder: StoredOrder = {
-      orderId,
-      userId: `reader_${crypto
-        .createHash("sha256")
-        .update(buyerEmail.toLowerCase())
-        .digest("hex")
-        .slice(0, 12)}`,
+    const rawItems = Array.isArray(req.body?.items) ? req.body.items : [];
+    if (rawItems.length === 0) {
+      return res.status(400).json({ error: "Order items are required." });
+    }
+
+    const buyerName = sanitizeStr(req.body?.buyerName, 120, "Reader");
+    const buyerEmail = sanitizeEmail(req.body?.buyerEmail);
+    const buyerPhone = sanitizeStr(req.body?.buyerPhone, 20);
+    const shippingAddress = sanitizeStr(req.body?.shippingAddress, 500);
+
+    if (!buyerEmail || shippingAddress.length < 5) {
+      return res.status(400).json({
+        error: "Valid buyer email and complete shipping address are required.",
+      });
+    }
+
+    const paymentStatus = normalizeRazorpayPaymentStatus(req.body?.paymentStatus);
+    const paymentMethod = req.body?.paymentMethod
+      ? sanitizeStr(req.body.paymentMethod, 32)
+      : undefined;
+
+    const recorded = await recordPaidOrderFromRazorpay({
+      razorpayOrderId,
+      razorpayPaymentId,
+      paymentStatus,
+      paymentMethod,
+      items: rawItems,
       buyerName,
       buyerEmail,
       buyerPhone: buyerPhone || undefined,
       shippingAddress,
-      bookSummary,
-      items: orderItems,
-      totalItems,
-      totalCents,
-      status: "confirmed",
-      paymentProvider: "razorpay",
-      razorpayOrderId: params.razorpayOrderId || undefined,
-      razorpayPaymentId: params.razorpayPaymentId || undefined,
-      paymentStatus: params.paymentStatus,
-      paymentMethod: params.paymentMethod || undefined,
-      fulfillmentStatus: "CONFIRMED",
-      statusHistory: [
-        {
-          status: "CONFIRMED",
-          emailed: false,
-          updatedAtIso: createdAtIso,
-        },
-      ],
-      createdAtIso,
-    };
+    });
 
-    const newActivity: StoredActivityRecord = {
-      activityId,
-      userId: newOrder.userId,
-      eventType: "ORDER_PLACED",
-      userName: buyerName,
-      userEmail: buyerEmail,
-      bookTitle: sanitizeStr(bookSummary, 120, "Book Order"),
-      quantity: Math.min(99, totalItems),
-      originalPrice: "₹399",
-      discountedPrice: "₹199",
-      totalAmount: totalFormatted,
-      shippingAddress,
-      orderId,
-      status: formatPaymentActivityStatus(
-        params.paymentStatus,
-        params.razorpayPaymentId,
-        params.paymentMethod
-      ),
-      syncedToSheet: false,
-      createdAtIso,
-    };
+    return res.json({
+      order: recorded.order,
+      activityId: recorded.activityId,
+      emailSent: recorded.emailSent,
+      emailConfigured: recorded.emailConfigured,
+      emailReason: recorded.emailReason,
+      adminNotified: recorded.adminNotified,
+    });
+  } catch (err: any) {
+    console.error("Create order error:", err);
+    const statusCode =
+      typeof err?.message === "string" && err.message.startsWith("Unknown book item:")
+        ? 400
+        : 500;
+    return res.status(statusCode).json({ error: err?.message || "Failed to record order." });
+  }
+});
 
-    storeDb.orders.unshift(newOrder);
-    storeDb.activityLogs.unshift(newActivity);
+// --- Admin Store, Owner Alert Settings, Order Status, Quick Mailer, Bulk Mail & Sheet Webhook Endpoints ---
+app.get("/api/admin/store", (req, res) => {
+  const adminToken = extractBearerToken(req);
+  if (!isValidAdminToken(adminToken)) {
+    return res.status(401).json({ error: "Valid Admin session token is required." });
+  }
+  const emailCfg = getEmailTransportConfig();
+  const adminNotifyInfo = getAdminNotifyEmailInfo();
+  const rzpCfg = getRazorpayCredentials();
+
+  return res.json({
+    orders: storeDb.orders,
+    activityLogs: storeDb.activityLogs,
+    sheetWebhookUrl: storeDb.sheetWebhookUrl,
+    emailConfig: {
+      configured: emailCfg.configured,
+      provider: emailCfg.provider,
+      from: emailCfg.from,
+      adminNotifyEmail: adminNotifyInfo.email,
+      adminNotifyEmailSource: adminNotifyInfo.source,
+    },
+    razorpayConfig: {
+      configured: rzpCfg.configured,
+      mode: rzpCfg.mode,
+      keyPrefix: rzpCfg.keyPrefix,
+    },
+  });
+});
+
+app.post("/api/admin/clear-test-data", (req, res) => {
+  const adminToken = extractBearerToken(req);
+  if (!isValidAdminToken(adminToken)) {
+    return res.status(401).json({ error: "Valid Admin session token is required." });
+  }
+  const clearedOrders = storeDb.orders.length;
+  const clearedLogs = storeDb.activityLogs.length;
+  storeDb.orders = [];
+  storeDb.activityLogs = [];
+  storeDb.lastClearedAtEpoch = Math.floor(Date.now() / 1000);
+  recentWebhookPaymentUpdates.clear();
+  pendingRazorpayCheckouts.clear();
+  saveStore();
+  return res.json({
+    cleared: true,
+    clearedOrders,
+    clearedLogs,
+  });
+});
+
+app.delete("/api/admin/orders/:orderId", (req, res) => {
+  const adminToken = extractBearerToken(req);
+  if (!isValidAdminToken(adminToken)) {
+    return res.status(401).json({ error: "Valid Admin session token is required." });
+  }
+  const orderId = sanitizeStr(req.params.orderId, 128);
+  if (!orderId) {
+    return res.status(400).json({ error: "Order ID is required." });
+  }
+  const before = storeDb.orders.length;
+  storeDb.orders = storeDb.orders.filter((o) => o.orderId !== orderId);
+  storeDb.activityLogs = storeDb.activityLogs.filter((r) => r.orderId !== orderId);
+  if (storeDb.orders.length !== before) {
     saveStore();
-    if (params.razorpayOrderId) {
-      pendingRazorpayCheckouts.delete(params.razorpayOrderId);
-    }
+  }
+  return res.json({ deleted: true, orderId });
+});
 
-    let emailSent = false;
-    let emailConfigured = getEmailTransportConfig().configured;
-    let emailReason: string | undefined;
-    let adminNotified = false;
-
-    if (params.sendEmails !== false && buyerEmail !== "reader@vsanjana.com") {
-      const customerMailPromise = sendOrderEmailViaServer({
-        orderId,
-        buyerName,
-        buyerEmail,
-        shippingAddress,
-        bookSummary,
-        totalAmount: totalFormatted,
-        razorpayPaymentId: params.razorpayPaymentId,
-        paymentStatus: params.paymentStatus,
-        orderStatus: "CONFIRMED",
-        isStatusUpdate: false,
-      })
-        .then((emailResult) => {
-          if (emailResult.sent) {
-            newOrder.lastEmailedStatus = "CONFIRMED";
-            newOrder.lastEmailedAtIso = new Date().toISOString();
-            if (newOrder.statusHistory && newOrder.statusHistory[0]) {
-              newOrder.statusHistory[0].emailed = true;
-            }
-            saveStore();
-          }
-          return emailResult;
-        })
-        .catch((emailErr: any) => {
-          console.error("Automatic confirmation email failed:", emailErr);
-          return {
-            sent: false,
-            configured: getEmailTransportConfig().configured,
-            reason: emailErr?.message || "Email dispatch failed.",
-          };
-        });
-
-      const adminMailPromise = sendAdminOrderAlertViaServer(newOrder)
-        .then((adminResult) => {
-          if (adminResult.sent) {
-            newOrder.adminNotifiedEmail = adminResult.recipient;
-            newOrder.adminNotifiedAtIso = new Date().toISOString();
-            saveStore();
-          }
-          return adminResult;
-        })
-        .catch((adminMailErr) => {
-          console.error("Automatic owner order notification email failed:", adminMailErr);
-          return { sent: false };
-        });
-
-      const [custRes, admRes] = await withTimeout(
-        Promise.all([customerMailPromise, adminMailPromise]),
-        4000,
-        [
-          {
-            sent: false,
-            configured: emailConfigured,
-            reason: "Order confirmation email is dispatching in the background.",
-          },
-          { sent: false },
-        ]
-      );
-
-      emailSent = Boolean(custRes?.sent);
-      emailConfigured = Boolean(custRes?.configured ?? emailConfigured);
-      emailReason = custRes?.reason;
-      adminNotified = Boolean(admRes?.sent);
-    }
-
-    if (storeDb.sheetWebhookUrl) {
-      void pushOrdersToSheetWebhook([newOrder]);
-    }
-
-    return {
-      order: newOrder,
-      activityId,
-      emailSent,
-      emailConfigured,
-      emailReason,
-      adminNotified,
-      createdNew: true,
-    };
+app.put("/api/admin/notify-email", (req, res) => {
+  const adminToken = extractBearerToken(req);
+  if (!isValidAdminToken(adminToken)) {
+    return res.status(401).json({ error: "Valid Admin session token is required." });
   }
 
-  app.post("/api/orders", async (req, res) => {
-    try {
-      const { keySecret } = getRazorpayCredentials();
-      const razorpayOrderId = sanitizeStr(req.body?.razorpayOrderId, 128);
-      const razorpayPaymentId = sanitizeStr(req.body?.razorpayPaymentId, 128);
-      const razorpaySignature = sanitizeStr(req.body?.razorpaySignature, 256);
-
-      if (!keySecret || !razorpayOrderId || !razorpayPaymentId || !razorpaySignature) {
-        return res.status(400).json({
-          error: "Verified Razorpay payment details are required to record an order.",
-        });
-      }
-
-      const expectedSignature = crypto
-        .createHmac("sha256", keySecret)
-        .update(`${razorpayOrderId}|${razorpayPaymentId}`)
-        .digest("hex");
-
-      if (!safeEqual(expectedSignature, razorpaySignature)) {
-        return res.status(401).json({ error: "Invalid Razorpay payment signature." });
-      }
-
-      const rawItems = Array.isArray(req.body?.items) ? req.body.items : [];
-      if (rawItems.length === 0) {
-        return res.status(400).json({ error: "Order items are required." });
-      }
-
-      const buyerName = sanitizeStr(req.body?.buyerName, 120, "Reader");
-      const buyerEmail = sanitizeEmail(req.body?.buyerEmail);
-      const buyerPhone = sanitizeStr(req.body?.buyerPhone, 20);
-      const shippingAddress = sanitizeStr(req.body?.shippingAddress, 500);
-
-      if (!buyerEmail || shippingAddress.length < 5) {
-        return res.status(400).json({
-          error: "Valid buyer email and complete shipping address are required.",
-        });
-      }
-
-      const paymentStatus = normalizeRazorpayPaymentStatus(req.body?.paymentStatus);
-      const paymentMethod = req.body?.paymentMethod
-        ? sanitizeStr(req.body.paymentMethod, 32)
-        : undefined;
-
-      const recorded = await recordPaidOrderFromRazorpay({
-        razorpayOrderId,
-        razorpayPaymentId,
-        paymentStatus,
-        paymentMethod,
-        items: rawItems,
-        buyerName,
-        buyerEmail,
-        buyerPhone: buyerPhone || undefined,
-        shippingAddress,
-      });
-
-      return res.json({
-        order: recorded.order,
-        activityId: recorded.activityId,
-        emailSent: recorded.emailSent,
-        emailConfigured: recorded.emailConfigured,
-        emailReason: recorded.emailReason,
-        adminNotified: recorded.adminNotified,
-      });
-    } catch (err: any) {
-      console.error("Create order error:", err);
-      const statusCode =
-        typeof err?.message === "string" && err.message.startsWith("Unknown book item:")
-          ? 400
-          : 500;
-      return res.status(statusCode).json({ error: err?.message || "Failed to record order." });
-    }
-  });
-
-  // --- Admin Store, Owner Alert Settings, Order Status, Quick Mailer, Bulk Mail & Sheet Webhook Endpoints ---
-  app.get("/api/admin/store", (req, res) => {
-    const adminToken = extractBearerToken(req);
-    if (!isValidAdminToken(adminToken)) {
-      return res.status(401).json({ error: "Valid Admin session token is required." });
-    }
-    const emailCfg = getEmailTransportConfig();
-    const adminNotifyInfo = getAdminNotifyEmailInfo();
-    const rzpCfg = getRazorpayCredentials();
-
-    return res.json({
-      orders: storeDb.orders,
-      activityLogs: storeDb.activityLogs,
-      sheetWebhookUrl: storeDb.sheetWebhookUrl,
-      emailConfig: {
-        configured: emailCfg.configured,
-        provider: emailCfg.provider,
-        from: emailCfg.from,
-        adminNotifyEmail: adminNotifyInfo.email,
-        adminNotifyEmailSource: adminNotifyInfo.source,
-      },
-      razorpayConfig: {
-        configured: rzpCfg.configured,
-        mode: rzpCfg.mode,
-        keyPrefix: rzpCfg.keyPrefix,
-      },
-    });
-  });
-
-  // Admin: Clear all test/old orders and activity logs from server store (preserves short stories & settings)
-  app.post("/api/admin/clear-test-data", (req, res) => {
-    const adminToken = extractBearerToken(req);
-    if (!isValidAdminToken(adminToken)) {
-      return res.status(401).json({ error: "Valid Admin session token is required." });
-    }
-    const clearedOrders = storeDb.orders.length;
-    const clearedLogs = storeDb.activityLogs.length;
-    storeDb.orders = [];
-    storeDb.activityLogs = [];
-    storeDb.lastClearedAtEpoch = Math.floor(Date.now() / 1000);
-    recentWebhookPaymentUpdates.clear();
-    pendingRazorpayCheckouts.clear();
+  const raw = String(req.body?.adminNotifyEmail ?? "").trim();
+  if (!raw) {
+    storeDb.adminNotifyEmail = "";
     saveStore();
+    const effective = getAdminNotifyEmailInfo();
     return res.json({
-      cleared: true,
-      clearedOrders,
-      clearedLogs,
+      adminNotifyEmail: effective.email,
+      adminNotifyEmailSource: effective.source,
     });
-  });
+  }
 
-  app.delete("/api/admin/orders/:orderId", (req, res) => {
+  const clean = sanitizeEmail(raw);
+  if (!clean) {
+    return res.status(400).json({ error: "Please enter a valid owner email address." });
+  }
+
+  storeDb.adminNotifyEmail = clean;
+  saveStore();
+  return res.json({
+    adminNotifyEmail: clean,
+    adminNotifyEmailSource: "portal",
+  });
+});
+
+app.post("/api/admin/notify-email/test", async (req, res) => {
+  try {
     const adminToken = extractBearerToken(req);
     if (!isValidAdminToken(adminToken)) {
       return res.status(401).json({ error: "Valid Admin session token is required." });
     }
+
+    const overrideRecipient = sanitizeEmail(req.body?.email);
+    const sampleOrder: StoredOrder = {
+      orderId: `ord_test_${Date.now().toString().slice(-6)}`,
+      userId: "sample_reader",
+      buyerName: "Aarav Sharma (Sample Customer)",
+      buyerEmail: "reader.sample@example.com",
+      buyerPhone: "+919876543210",
+      shippingAddress: "42, Jubilee Hills, Road No. 12, Hyderabad, Telangana 500033, India",
+      bookSummary: "DHRUV TARA x2",
+      items: [
+        {
+          bookId: "dhruv-tara",
+          title: "DHRUV TARA",
+          quantity: 2,
+          unitPriceCents: 19900,
+          subtotalCents: 39800,
+        },
+      ],
+      totalItems: 2,
+      totalCents: 39800,
+      status: "confirmed",
+      paymentProvider: "razorpay",
+      razorpayOrderId: "order_SampleTest123",
+      razorpayPaymentId: "pay_SampleTest456",
+      paymentStatus: "captured",
+      paymentMethod: "upi",
+      fulfillmentStatus: "CONFIRMED",
+      createdAtIso: new Date().toISOString(),
+    };
+
+    const result = await sendAdminOrderAlertViaServer(sampleOrder, {
+      overrideRecipient: overrideRecipient || undefined,
+      isTest: true,
+    });
+
+    return res.json(result);
+  } catch (err: any) {
+    console.error("Test admin alert email error:", err);
+    return res.status(500).json({
+      sent: false,
+      configured: getEmailTransportConfig().configured,
+      error: err?.message || "Failed to send test order notification email.",
+    });
+  }
+});
+
+app.post("/api/admin/orders/:orderId/mail-admin", async (req, res) => {
+  try {
+    const adminToken = extractBearerToken(req);
+    if (!isValidAdminToken(adminToken)) {
+      return res.status(401).json({ error: "Valid Admin session token is required." });
+    }
+
     const orderId = sanitizeStr(req.params.orderId, 128);
-    if (!orderId) {
-      return res.status(400).json({ error: "Order ID is required." });
+    const order = findOrHydrateOrder(orderId, req.body?.orderSnapshot);
+    if (!order) {
+      return res.status(404).json({ error: "Order not found." });
     }
-    const before = storeDb.orders.length;
-    storeDb.orders = storeDb.orders.filter((o) => o.orderId !== orderId);
-    storeDb.activityLogs = storeDb.activityLogs.filter((r) => r.orderId !== orderId);
-    if (storeDb.orders.length !== before) {
+
+    const result = await sendAdminOrderAlertViaServer(order);
+    if (result.sent) {
+      order.adminNotifiedEmail = result.recipient;
+      order.adminNotifiedAtIso = new Date().toISOString();
       saveStore();
     }
-    return res.json({ deleted: true, orderId });
-  });
 
-  // Admin: Save or clear the store owner email that automatically receives full paid order details
-  app.put("/api/admin/notify-email", (req, res) => {
+    return res.json({
+      order,
+      ...result,
+    });
+  } catch (err: any) {
+    console.error("Admin resend order alert error:", err);
+    return res.status(500).json({
+      sent: false,
+      configured: getEmailTransportConfig().configured,
+      error: err?.message || "Failed to email order details to owner.",
+    });
+  }
+});
+
+app.post("/api/admin/orders/direct-mail-status", async (req, res) => {
+  try {
     const adminToken = extractBearerToken(req);
     if (!isValidAdminToken(adminToken)) {
       return res.status(401).json({ error: "Valid Admin session token is required." });
     }
 
-    const raw = String(req.body?.adminNotifyEmail ?? "").trim();
-    if (!raw) {
-      storeDb.adminNotifyEmail = "";
-      saveStore();
-      const effective = getAdminNotifyEmailInfo();
-      return res.json({
-        adminNotifyEmail: effective.email,
-        adminNotifyEmailSource: effective.source,
-      });
+    const buyerEmail = sanitizeEmail(req.body?.buyerEmail);
+    const buyerName = sanitizeStr(req.body?.buyerName, 120, "Reader");
+    const bookSummary = sanitizeStr(req.body?.bookSummary, 250, "DHRUV TARA x1");
+    const shippingAddress = sanitizeStr(req.body?.shippingAddress, 500, "—");
+    const orderStatus = sanitizeStr(req.body?.orderStatus, 40, "CONFIRMED").toUpperCase();
+    const statusNote = sanitizeStr(req.body?.statusNote, 300);
+    const totalRupees = Number(req.body?.totalRupees ?? 199);
+    const safeTotalCents = Number.isFinite(totalRupees)
+      ? Math.max(0, Math.min(10_000_000, Math.round(totalRupees * 100)))
+      : 19900;
+    const saveToOrders = req.body?.saveToOrders !== false;
+
+    if (!buyerEmail) {
+      return res.status(400).json({ error: "Please enter a valid customer email address." });
     }
 
-    const clean = sanitizeEmail(raw);
-    if (!clean) {
-      return res.status(400).json({ error: "Please enter a valid owner email address." });
-    }
+    const requestedOrderId = sanitizeStr(req.body?.orderId, 128);
+    const orderId =
+      requestedOrderId || `ord_${Date.now()}_${crypto.randomBytes(3).toString("hex")}`;
 
-    storeDb.adminNotifyEmail = clean;
-    saveStore();
-    return res.json({
-      adminNotifyEmail: clean,
-      adminNotifyEmailSource: "portal",
-    });
-  });
+    let order = storeDb.orders.find((o) => o.orderId === orderId);
+    const isStatusUpdate = Boolean(order?.lastEmailedStatus) || orderStatus !== "CONFIRMED";
 
-  // Admin: Send a test paid-order notification email to the owner's email address
-  app.post("/api/admin/notify-email/test", async (req, res) => {
-    try {
-      const adminToken = extractBearerToken(req);
-      if (!isValidAdminToken(adminToken)) {
-        return res.status(401).json({ error: "Valid Admin session token is required." });
-      }
-
-      const overrideRecipient = sanitizeEmail(req.body?.email);
-      const sampleOrder: StoredOrder = {
-        orderId: `ord_test_${Date.now().toString().slice(-6)}`,
-        userId: "sample_reader",
-        buyerName: "Aarav Sharma (Sample Customer)",
-        buyerEmail: "reader.sample@example.com",
-        buyerPhone: "+919876543210",
-        shippingAddress: "42, Jubilee Hills, Road No. 12, Hyderabad, Telangana 500033, India",
-        bookSummary: "DHRUV TARA x2",
-        items: [
-          {
-            bookId: "dhruv-tara",
-            title: "DHRUV TARA",
-            quantity: 2,
-            unitPriceCents: 19900,
-            subtotalCents: 39800,
-          },
-        ],
-        totalItems: 2,
-        totalCents: 39800,
-        status: "confirmed",
-        paymentProvider: "razorpay",
-        razorpayOrderId: "order_SampleTest123",
-        razorpayPaymentId: "pay_SampleTest456",
-        paymentStatus: "captured",
-        paymentMethod: "upi",
-        fulfillmentStatus: "CONFIRMED",
-        createdAtIso: new Date().toISOString(),
-      };
-
-      const result = await sendAdminOrderAlertViaServer(sampleOrder, {
-        overrideRecipient: overrideRecipient || undefined,
-        isTest: true,
-      });
-
-      return res.json(result);
-    } catch (err: any) {
-      console.error("Test admin alert email error:", err);
-      return res.status(500).json({
-        sent: false,
-        configured: getEmailTransportConfig().configured,
-        error: err?.message || "Failed to send test order notification email.",
-      });
-    }
-  });
-
-  // Admin: Resend full itemized details of any existing order to the store owner's email
-  app.post("/api/admin/orders/:orderId/mail-admin", async (req, res) => {
-    try {
-      const adminToken = extractBearerToken(req);
-      if (!isValidAdminToken(adminToken)) {
-        return res.status(401).json({ error: "Valid Admin session token is required." });
-      }
-
-      const orderId = sanitizeStr(req.params.orderId, 128);
-      const order = findOrHydrateOrder(orderId, req.body?.orderSnapshot);
+    if (saveToOrders) {
+      const nowIso = new Date().toISOString();
       if (!order) {
-        return res.status(404).json({ error: "Order not found." });
-      }
-
-      const result = await sendAdminOrderAlertViaServer(order);
-      if (result.sent) {
-        order.adminNotifiedEmail = result.recipient;
-        order.adminNotifiedAtIso = new Date().toISOString();
-        saveStore();
-      }
-
-      return res.json({
-        order,
-        ...result,
-      });
-    } catch (err: any) {
-      console.error("Admin resend order alert error:", err);
-      return res.status(500).json({
-        sent: false,
-        configured: getEmailTransportConfig().configured,
-        error: err?.message || "Failed to email order details to owner.",
-      });
-    }
-  });
-
-  // Admin: Direct Order Status Mailer (creates/updates an order record if requested and mails the customer)
-  app.post("/api/admin/orders/direct-mail-status", async (req, res) => {
-    try {
-      const adminToken = extractBearerToken(req);
-      if (!isValidAdminToken(adminToken)) {
-        return res.status(401).json({ error: "Valid Admin session token is required." });
-      }
-
-      const buyerEmail = sanitizeEmail(req.body?.buyerEmail);
-      const buyerName = sanitizeStr(req.body?.buyerName, 120, "Reader");
-      const bookSummary = sanitizeStr(req.body?.bookSummary, 250, "DHRUV TARA x1");
-      const shippingAddress = sanitizeStr(req.body?.shippingAddress, 500, "—");
-      const orderStatus = sanitizeStr(req.body?.orderStatus, 40, "CONFIRMED").toUpperCase();
-      const statusNote = sanitizeStr(req.body?.statusNote, 300);
-      const totalRupees = Number(req.body?.totalRupees ?? 199);
-      const safeTotalCents = Number.isFinite(totalRupees)
-        ? Math.max(0, Math.min(10_000_000, Math.round(totalRupees * 100)))
-        : 19900;
-      const saveToOrders = req.body?.saveToOrders !== false;
-
-      if (!buyerEmail) {
-        return res.status(400).json({ error: "Please enter a valid customer email address." });
-      }
-
-      const requestedOrderId = sanitizeStr(req.body?.orderId, 128);
-      const orderId =
-        requestedOrderId || `ord_${Date.now()}_${crypto.randomBytes(3).toString("hex")}`;
-
-      let order = storeDb.orders.find((o) => o.orderId === orderId);
-      const isStatusUpdate = Boolean(order?.lastEmailedStatus) || orderStatus !== "CONFIRMED";
-
-      if (saveToOrders) {
-        const nowIso = new Date().toISOString();
-        if (!order) {
-          order = {
-            orderId,
-            userId: `reader_${crypto
-              .createHash("sha256")
-              .update(buyerEmail.toLowerCase())
-              .digest("hex")
-              .slice(0, 12)}`,
-            buyerName,
-            buyerEmail,
-            shippingAddress,
-            bookSummary,
-            totalItems: 1,
-            totalCents: safeTotalCents,
-            status: "confirmed",
-            paymentStatus: "paid",
-            fulfillmentStatus: orderStatus,
-            statusNote: statusNote || undefined,
-            statusHistory: [],
-            createdAtIso: nowIso,
-          };
-          storeDb.orders.unshift(order);
-
-          storeDb.activityLogs.unshift({
-            activityId: `act_${Date.now()}_${crypto.randomBytes(3).toString("hex")}`,
-            userId: order.userId,
-            eventType: "ORDER_PLACED",
-            userName: buyerName,
-            userEmail: buyerEmail,
-            bookTitle: sanitizeStr(bookSummary, 120, "Book Order"),
-            quantity: 1,
-            originalPrice: "₹399",
-            discountedPrice: "₹199",
-            totalAmount: formatRupees(safeTotalCents),
-            shippingAddress,
-            orderId,
-            status: orderStatus,
-            syncedToSheet: false,
-            createdAtIso: nowIso,
-          });
-        } else {
-          order.buyerName = buyerName;
-          order.buyerEmail = buyerEmail;
-          order.bookSummary = bookSummary;
-          if (shippingAddress && shippingAddress !== "—") {
-            order.shippingAddress = shippingAddress;
-          }
-          order.fulfillmentStatus = orderStatus;
-          order.statusNote = statusNote;
-          const matchingActivity = storeDb.activityLogs.find(
-            (r) => r.eventType === "ORDER_PLACED" && r.orderId === order!.orderId
-          );
-          if (matchingActivity) {
-            matchingActivity.status = orderStatus;
-            matchingActivity.syncedToSheet = false;
-          }
-        }
-      }
-
-      const emailResult = await sendOrderEmailViaServer({
-        orderId,
-        buyerName,
-        buyerEmail,
-        shippingAddress,
-        bookSummary,
-        totalAmount: formatRupees(order ? order.totalCents : safeTotalCents),
-        razorpayPaymentId: order?.razorpayPaymentId,
-        paymentStatus: order?.paymentStatus || "paid",
-        orderStatus,
-        statusNote: statusNote || undefined,
-        isStatusUpdate,
-      });
-
-      if (order) {
-        if (emailResult.sent) {
-          order.lastEmailedStatus = orderStatus;
-          order.lastEmailedAtIso = new Date().toISOString();
-        }
-        appendOrderHistory(order, orderStatus, statusNote || undefined, emailResult.sent);
-        saveStore();
-        if (storeDb.sheetWebhookUrl) {
-          void pushOrdersToSheetWebhook([order]);
-        }
-      }
-
-      return res.json({
-        order: order || {
+        order = {
           orderId,
-          userId: "direct",
+          userId: `reader_${crypto
+            .createHash("sha256")
+            .update(buyerEmail.toLowerCase())
+            .digest("hex")
+            .slice(0, 12)}`,
           buyerName,
           buyerEmail,
           shippingAddress,
@@ -2069,90 +1986,211 @@ async function startServer() {
           totalItems: 1,
           totalCents: safeTotalCents,
           status: "confirmed",
+          paymentStatus: "paid",
           fulfillmentStatus: orderStatus,
-          statusNote,
-          createdAtIso: new Date().toISOString(),
-        },
-        ...emailResult,
-      });
-    } catch (err: any) {
-      console.error("Admin direct-mail-status error:", err);
-      return res.status(500).json({
-        sent: false,
-        configured: getEmailTransportConfig().configured,
-        error: err?.message || "Failed to send order status email.",
-      });
-    }
-  });
+          statusNote: statusNote || undefined,
+          statusHistory: [],
+          createdAtIso: nowIso,
+        };
+        storeDb.orders.unshift(order);
 
-  // Admin: Bulk send pending order status emails when server SMTP/Resend is configured
-  app.post("/api/admin/orders/mail-all-pending", async (req, res) => {
-    try {
-      const adminToken = extractBearerToken(req);
-      if (!isValidAdminToken(adminToken)) {
-        return res.status(401).json({ error: "Valid Admin session token is required." });
-      }
-
-      const cfg = getEmailTransportConfig();
-      if (!cfg.configured) {
-        return res.status(400).json({
-          configured: false,
-          error:
-            "Bulk auto-email requires SMTP_USER & SMTP_PASS (Gmail App Password) or RESEND_API_KEY in Settings → Secrets. You can still send individual order emails using Open in Gmail.",
+        storeDb.activityLogs.unshift({
+          activityId: `act_${Date.now()}_${crypto.randomBytes(3).toString("hex")}`,
+          userId: order.userId,
+          eventType: "ORDER_PLACED",
+          userName: buyerName,
+          userEmail: buyerEmail,
+          bookTitle: sanitizeStr(bookSummary, 120, "Book Order"),
+          quantity: 1,
+          originalPrice: "₹399",
+          discountedPrice: "₹199",
+          totalAmount: formatRupees(safeTotalCents),
+          shippingAddress,
+          orderId,
+          status: orderStatus,
+          syncedToSheet: false,
+          createdAtIso: nowIso,
         });
-      }
-
-      const pendingOrders = storeDb.orders.filter((o) => {
-        const cur = (o.fulfillmentStatus || "CONFIRMED").trim().toUpperCase();
-        const emailed = (o.lastEmailedStatus || "").trim().toUpperCase();
-        return Boolean(sanitizeEmail(o.buyerEmail)) && (!emailed || emailed !== cur);
-      });
-
-      let sentCount = 0;
-      const failures: string[] = [];
-
-      for (const order of pendingOrders) {
-        const curStatus = (order.fulfillmentStatus || "CONFIRMED").trim().toUpperCase();
-        const isUpdate = Boolean(order.lastEmailedStatus) || curStatus !== "CONFIRMED";
-        try {
-          const result = await sendOrderEmailViaServer({
-            orderId: order.orderId,
-            buyerName: order.buyerName,
-            buyerEmail: order.buyerEmail,
-            shippingAddress: order.shippingAddress,
-            bookSummary: order.bookSummary,
-            totalAmount: formatRupees(order.totalCents),
-            razorpayPaymentId: order.razorpayPaymentId,
-            paymentStatus: order.paymentStatus,
-            orderStatus: curStatus,
-            statusNote: order.statusNote,
-            isStatusUpdate: isUpdate,
-          });
-          if (result.sent) {
-            order.lastEmailedStatus = curStatus;
-            order.lastEmailedAtIso = new Date().toISOString();
-            appendOrderHistory(order, curStatus, order.statusNote, true);
-            sentCount += 1;
-          }
-        } catch (err: any) {
-          failures.push(`${order.buyerEmail} (${order.orderId}): ${err?.message || "Failed"}`);
+      } else {
+        order.buyerName = buyerName;
+        order.buyerEmail = buyerEmail;
+        order.bookSummary = bookSummary;
+        if (shippingAddress && shippingAddress !== "—") {
+          order.shippingAddress = shippingAddress;
+        }
+        order.fulfillmentStatus = orderStatus;
+        order.statusNote = statusNote;
+        const matchingActivity = storeDb.activityLogs.find(
+          (r) => r.eventType === "ORDER_PLACED" && r.orderId === order!.orderId
+        );
+        if (matchingActivity) {
+          matchingActivity.status = orderStatus;
+          matchingActivity.syncedToSheet = false;
         }
       }
-
-      saveStore();
-      return res.json({
-        sentCount,
-        totalPending: pendingOrders.length,
-        failures,
-        orders: storeDb.orders,
-      });
-    } catch (err: any) {
-      console.error("Bulk mail pending error:", err);
-      return res.status(500).json({ error: err?.message || "Bulk email send failed." });
     }
-  });
 
-  app.patch("/api/admin/orders/:orderId/status", async (req, res) => {
+    const emailResult = await sendOrderEmailViaServer({
+      orderId,
+      buyerName,
+      buyerEmail,
+      shippingAddress,
+      bookSummary,
+      totalAmount: formatRupees(order ? order.totalCents : safeTotalCents),
+      razorpayPaymentId: order?.razorpayPaymentId,
+      paymentStatus: order?.paymentStatus || "paid",
+      orderStatus,
+      statusNote: statusNote || undefined,
+      isStatusUpdate,
+    });
+
+    if (order) {
+      if (emailResult.sent) {
+        order.lastEmailedStatus = orderStatus;
+        order.lastEmailedAtIso = new Date().toISOString();
+      }
+      appendOrderHistory(order, orderStatus, statusNote || undefined, emailResult.sent);
+      saveStore();
+      if (storeDb.sheetWebhookUrl) {
+        void pushOrdersToSheetWebhook([order]);
+      }
+    }
+
+    return res.json({
+      order: order || {
+        orderId,
+        userId: "direct",
+        buyerName,
+        buyerEmail,
+        shippingAddress,
+        bookSummary,
+        totalItems: 1,
+        totalCents: safeTotalCents,
+        status: "confirmed",
+        fulfillmentStatus: orderStatus,
+        statusNote,
+        createdAtIso: new Date().toISOString(),
+      },
+      ...emailResult,
+    });
+  } catch (err: any) {
+    console.error("Admin direct-mail-status error:", err);
+    return res.status(500).json({
+      sent: false,
+      configured: getEmailTransportConfig().configured,
+      error: err?.message || "Failed to send order status email.",
+    });
+  }
+});
+
+app.post("/api/admin/orders/mail-all-pending", async (req, res) => {
+  try {
+    const adminToken = extractBearerToken(req);
+    if (!isValidAdminToken(adminToken)) {
+      return res.status(401).json({ error: "Valid Admin session token is required." });
+    }
+
+    const cfg = getEmailTransportConfig();
+    if (!cfg.configured) {
+      return res.status(400).json({
+        configured: false,
+        error:
+          "Bulk auto-email requires SMTP_USER & SMTP_PASS (Gmail App Password) or RESEND_API_KEY in Settings → Secrets. You can still send individual order emails using Open in Gmail.",
+      });
+    }
+
+    const pendingOrders = storeDb.orders.filter((o) => {
+      const cur = (o.fulfillmentStatus || "CONFIRMED").trim().toUpperCase();
+      const emailed = (o.lastEmailedStatus || "").trim().toUpperCase();
+      return Boolean(sanitizeEmail(o.buyerEmail)) && (!emailed || emailed !== cur);
+    });
+
+    let sentCount = 0;
+    const failures: string[] = [];
+
+    for (const order of pendingOrders) {
+      const curStatus = (order.fulfillmentStatus || "CONFIRMED").trim().toUpperCase();
+      const isUpdate = Boolean(order.lastEmailedStatus) || curStatus !== "CONFIRMED";
+      try {
+        const result = await sendOrderEmailViaServer({
+          orderId: order.orderId,
+          buyerName: order.buyerName,
+          buyerEmail: order.buyerEmail,
+          shippingAddress: order.shippingAddress,
+          bookSummary: order.bookSummary,
+          totalAmount: formatRupees(order.totalCents),
+          razorpayPaymentId: order.razorpayPaymentId,
+          paymentStatus: order.paymentStatus,
+          orderStatus: curStatus,
+          statusNote: order.statusNote,
+          isStatusUpdate: isUpdate,
+        });
+        if (result.sent) {
+          order.lastEmailedStatus = curStatus;
+          order.lastEmailedAtIso = new Date().toISOString();
+          appendOrderHistory(order, curStatus, order.statusNote, true);
+          sentCount += 1;
+        }
+      } catch (err: any) {
+        failures.push(`${order.buyerEmail} (${order.orderId}): ${err?.message || "Failed"}`);
+      }
+    }
+
+    saveStore();
+    return res.json({
+      sentCount,
+      totalPending: pendingOrders.length,
+      failures,
+      orders: storeDb.orders,
+    });
+  } catch (err: any) {
+    console.error("Bulk mail pending error:", err);
+    return res.status(500).json({ error: err?.message || "Bulk email send failed." });
+  }
+});
+
+app.patch("/api/admin/orders/:orderId/status", async (req, res) => {
+  const adminToken = extractBearerToken(req);
+  if (!isValidAdminToken(adminToken)) {
+    return res.status(401).json({ error: "Valid Admin session token is required." });
+  }
+
+  const orderId = sanitizeStr(req.params.orderId, 128);
+  const order = findOrHydrateOrder(orderId, req.body?.orderSnapshot);
+  if (!order) {
+    return res.status(404).json({ error: "Order not found." });
+  }
+
+  const newStatus = sanitizeStr(
+    req.body?.fulfillmentStatus,
+    40,
+    order.fulfillmentStatus || "CONFIRMED"
+  ).toUpperCase();
+  order.fulfillmentStatus = newStatus;
+  if (req.body?.statusNote !== undefined) {
+    order.statusNote = sanitizeStr(req.body.statusNote, 300);
+  }
+  appendOrderHistory(order, newStatus, order.statusNote, false);
+
+  const matchingActivity = storeDb.activityLogs.find(
+    (r) => r.eventType === "ORDER_PLACED" && r.orderId === order.orderId
+  );
+  if (matchingActivity) {
+    matchingActivity.status = newStatus;
+    matchingActivity.syncedToSheet = false;
+  }
+
+  saveStore();
+
+  if (storeDb.sheetWebhookUrl) {
+    void pushOrdersToSheetWebhook([order]);
+  }
+
+  return res.json({ order });
+});
+
+app.post("/api/admin/orders/:orderId/mail-status", async (req, res) => {
+  try {
     const adminToken = extractBearerToken(req);
     if (!isValidAdminToken(adminToken)) {
       return res.status(401).json({ error: "Valid Admin session token is required." });
@@ -2164,1267 +2202,1211 @@ async function startServer() {
       return res.status(404).json({ error: "Order not found." });
     }
 
-    const newStatus = sanitizeStr(
-      req.body?.fulfillmentStatus,
+    const cleanStatus = sanitizeStr(
+      req.body?.orderStatus,
       40,
       order.fulfillmentStatus || "CONFIRMED"
     ).toUpperCase();
-    order.fulfillmentStatus = newStatus;
-    if (req.body?.statusNote !== undefined) {
-      order.statusNote = sanitizeStr(req.body.statusNote, 300);
-    }
-    appendOrderHistory(order, newStatus, order.statusNote, false);
+    const cleanNote =
+      req.body?.statusNote !== undefined
+        ? sanitizeStr(req.body.statusNote, 300)
+        : order.statusNote || "";
+
+    const isStatusUpdate =
+      Boolean(order.lastEmailedStatus) || cleanStatus !== "CONFIRMED";
+
+    order.fulfillmentStatus = cleanStatus;
+    order.statusNote = cleanNote;
 
     const matchingActivity = storeDb.activityLogs.find(
       (r) => r.eventType === "ORDER_PLACED" && r.orderId === order.orderId
     );
     if (matchingActivity) {
-      matchingActivity.status = newStatus;
+      matchingActivity.status = cleanStatus;
       matchingActivity.syncedToSheet = false;
     }
 
+    const emailResult = await sendOrderEmailViaServer({
+      orderId: order.orderId,
+      buyerName: order.buyerName,
+      buyerEmail: order.buyerEmail,
+      shippingAddress: order.shippingAddress,
+      bookSummary: order.bookSummary,
+      totalAmount: formatRupees(order.totalCents),
+      razorpayPaymentId: order.razorpayPaymentId,
+      paymentStatus: order.paymentStatus,
+      orderStatus: cleanStatus,
+      statusNote: cleanNote || undefined,
+      isStatusUpdate,
+    });
+
+    if (emailResult.sent) {
+      order.lastEmailedStatus = cleanStatus;
+      order.lastEmailedAtIso = new Date().toISOString();
+    }
+    appendOrderHistory(order, cleanStatus, cleanNote || undefined, emailResult.sent);
     saveStore();
 
     if (storeDb.sheetWebhookUrl) {
       void pushOrdersToSheetWebhook([order]);
     }
 
-    return res.json({ order });
-  });
-
-  app.post("/api/admin/orders/:orderId/mail-status", async (req, res) => {
-    try {
-      const adminToken = extractBearerToken(req);
-      if (!isValidAdminToken(adminToken)) {
-        return res.status(401).json({ error: "Valid Admin session token is required." });
-      }
-
-      const orderId = sanitizeStr(req.params.orderId, 128);
-      const order = findOrHydrateOrder(orderId, req.body?.orderSnapshot);
-      if (!order) {
-        return res.status(404).json({ error: "Order not found." });
-      }
-
-      const cleanStatus = sanitizeStr(
-        req.body?.orderStatus,
-        40,
-        order.fulfillmentStatus || "CONFIRMED"
-      ).toUpperCase();
-      const cleanNote =
-        req.body?.statusNote !== undefined
-          ? sanitizeStr(req.body.statusNote, 300)
-          : order.statusNote || "";
-
-      const isStatusUpdate =
-        Boolean(order.lastEmailedStatus) || cleanStatus !== "CONFIRMED";
-
-      order.fulfillmentStatus = cleanStatus;
-      order.statusNote = cleanNote;
-
-      const matchingActivity = storeDb.activityLogs.find(
-        (r) => r.eventType === "ORDER_PLACED" && r.orderId === order.orderId
-      );
-      if (matchingActivity) {
-        matchingActivity.status = cleanStatus;
-        matchingActivity.syncedToSheet = false;
-      }
-
-      const emailResult = await sendOrderEmailViaServer({
-        orderId: order.orderId,
-        buyerName: order.buyerName,
-        buyerEmail: order.buyerEmail,
-        shippingAddress: order.shippingAddress,
-        bookSummary: order.bookSummary,
-        totalAmount: formatRupees(order.totalCents),
-        razorpayPaymentId: order.razorpayPaymentId,
-        paymentStatus: order.paymentStatus,
-        orderStatus: cleanStatus,
-        statusNote: cleanNote || undefined,
-        isStatusUpdate,
-      });
-
-      if (emailResult.sent) {
-        order.lastEmailedStatus = cleanStatus;
-        order.lastEmailedAtIso = new Date().toISOString();
-      }
-      appendOrderHistory(order, cleanStatus, cleanNote || undefined, emailResult.sent);
-      saveStore();
-
-      if (storeDb.sheetWebhookUrl) {
-        void pushOrdersToSheetWebhook([order]);
-      }
-
-      return res.json({
-        order,
-        ...emailResult,
-      });
-    } catch (err: any) {
-      console.error("Admin mail-status error:", err);
-      return res.status(500).json({
-        sent: false,
-        configured: getEmailTransportConfig().configured,
-        error: err?.message || "Failed to send order status email.",
-      });
-    }
-  });
-
-  app.post("/api/admin/orders/:orderId/mark-emailed", (req, res) => {
-    const adminToken = extractBearerToken(req);
-    if (!isValidAdminToken(adminToken)) {
-      return res.status(401).json({ error: "Valid Admin session token is required." });
-    }
-
-    const orderId = sanitizeStr(req.params.orderId, 128);
-    const order = findOrHydrateOrder(orderId, req.body?.orderSnapshot);
-    if (!order) {
-      return res.status(404).json({ error: "Order not found." });
-    }
-
-    const emailedStatus = sanitizeStr(
-      req.body?.emailedStatus,
-      60,
-      order.fulfillmentStatus || "CONFIRMED"
-    ).toUpperCase();
-    order.lastEmailedStatus = emailedStatus;
-    order.lastEmailedAtIso = new Date().toISOString();
-    if (order.statusHistory && order.statusHistory[0]) {
-      order.statusHistory[0].emailed = true;
-    } else {
-      appendOrderHistory(order, emailedStatus, order.statusNote, true);
-    }
-    saveStore();
-    return res.json({ order });
-  });
-
-  app.put("/api/admin/sheet-webhook", (req, res) => {
-    const adminToken = extractBearerToken(req);
-    if (!isValidAdminToken(adminToken)) {
-      return res.status(401).json({ error: "Valid Admin session token is required." });
-    }
-    const rawUrl = String(req.body?.sheetWebhookUrl || "").trim();
-    if (rawUrl && !isAllowedGoogleAppsScriptUrl(rawUrl)) {
-      return res.status(400).json({
-        error:
-          "Please enter a valid Google Apps Script Web App URL starting with https://script.google.com/.",
-      });
-    }
-    storeDb.sheetWebhookUrl = rawUrl;
-    saveStore();
-    return res.json({ sheetWebhookUrl: storeDb.sheetWebhookUrl });
-  });
-
-  app.post("/api/admin/sheet-webhook/sync", async (req, res) => {
-    const adminToken = extractBearerToken(req);
-    if (!isValidAdminToken(adminToken)) {
-      return res.status(401).json({ error: "Valid Admin session token is required." });
-    }
-    if (!storeDb.sheetWebhookUrl) {
-      return res.status(400).json({ error: "No Google Sheet webhook URL configured." });
-    }
-    const result = await pushOrdersToSheetWebhook(storeDb.orders);
-    if (result.error) {
-      return res.status(502).json({ error: result.error });
-    }
-    return res.json({ pushed: result.pushed });
-  });
-
-  // --- Razorpay Payment Gateway Endpoints ---
-  app.get("/api/payments/razorpay/mode", (_req, res) => {
-    const rzpCfg = getRazorpayCredentials();
     return res.json({
-      configured: rzpCfg.configured,
-      mode: rzpCfg.mode,
-      keyPrefix: rzpCfg.keyPrefix,
+      order,
+      ...emailResult,
     });
+  } catch (err: any) {
+    console.error("Admin mail-status error:", err);
+    return res.status(500).json({
+      sent: false,
+      configured: getEmailTransportConfig().configured,
+      error: err?.message || "Failed to send order status email.",
+    });
+  }
+});
+
+app.post("/api/admin/orders/:orderId/mark-emailed", (req, res) => {
+  const adminToken = extractBearerToken(req);
+  if (!isValidAdminToken(adminToken)) {
+    return res.status(401).json({ error: "Valid Admin session token is required." });
+  }
+
+  const orderId = sanitizeStr(req.params.orderId, 128);
+  const order = findOrHydrateOrder(orderId, req.body?.orderSnapshot);
+  if (!order) {
+    return res.status(404).json({ error: "Order not found." });
+  }
+
+  const emailedStatus = sanitizeStr(
+    req.body?.emailedStatus,
+    60,
+    order.fulfillmentStatus || "CONFIRMED"
+  ).toUpperCase();
+  order.lastEmailedStatus = emailedStatus;
+  order.lastEmailedAtIso = new Date().toISOString();
+  if (order.statusHistory && order.statusHistory[0]) {
+    order.statusHistory[0].emailed = true;
+  } else {
+    appendOrderHistory(order, emailedStatus, order.statusNote, true);
+  }
+  saveStore();
+  return res.json({ order });
+});
+
+app.put("/api/admin/sheet-webhook", (req, res) => {
+  const adminToken = extractBearerToken(req);
+  if (!isValidAdminToken(adminToken)) {
+    return res.status(401).json({ error: "Valid Admin session token is required." });
+  }
+  const rawUrl = String(req.body?.sheetWebhookUrl || "").trim();
+  if (rawUrl && !isAllowedGoogleAppsScriptUrl(rawUrl)) {
+    return res.status(400).json({
+      error:
+        "Please enter a valid Google Apps Script Web App URL starting with https://script.google.com/.",
+    });
+  }
+  storeDb.sheetWebhookUrl = rawUrl;
+  saveStore();
+  return res.json({ sheetWebhookUrl: storeDb.sheetWebhookUrl });
+});
+
+app.post("/api/admin/sheet-webhook/sync", async (req, res) => {
+  const adminToken = extractBearerToken(req);
+  if (!isValidAdminToken(adminToken)) {
+    return res.status(401).json({ error: "Valid Admin session token is required." });
+  }
+  if (!storeDb.sheetWebhookUrl) {
+    return res.status(400).json({ error: "No Google Sheet webhook URL configured." });
+  }
+  const result = await pushOrdersToSheetWebhook(storeDb.orders);
+  if (result.error) {
+    return res.status(502).json({ error: result.error });
+  }
+  return res.json({ pushed: result.pushed });
+});
+
+// --- Razorpay Payment Gateway Endpoints ---
+app.get("/api/payments/razorpay/mode", (_req, res) => {
+  const rzpCfg = getRazorpayCredentials();
+  return res.json({
+    configured: rzpCfg.configured,
+    mode: rzpCfg.mode,
+    keyPrefix: rzpCfg.keyPrefix,
   });
+});
 
-  app.post("/api/payments/razorpay/create-order", async (req, res) => {
-    try {
-      const { keyId, keySecret } = getRazorpayCredentials();
+app.post("/api/payments/razorpay/create-order", async (req, res) => {
+  try {
+    const { keyId, keySecret } = getRazorpayCredentials();
 
-      if (!keyId || !keySecret) {
-        return res.status(500).json({
-          error:
-            "Razorpay credentials are not configured on the server. Set RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET.",
-        });
-      }
-
-      const rawItems = Array.isArray(req.body?.items) ? req.body.items : [];
-      if (rawItems.length === 0) {
-        return res.status(400).json({ error: "No book items provided for payment." });
-      }
-
-      let amountPaise = 0;
-      const summaryParts: string[] = [];
-
-      for (const item of rawItems) {
-        const bookId = String(item?.bookId || "").trim();
-        const catalogEntry = SERVER_BOOK_CATALOG[bookId];
-        if (!catalogEntry) {
-          return res.status(400).json({ error: `Unknown book item: ${bookId}` });
-        }
-        const qty = Math.max(1, Math.min(99, Math.round(Number(item?.quantity || 1))));
-        amountPaise += catalogEntry.pricePaise * qty;
-        summaryParts.push(`${catalogEntry.title} x${qty}`);
-      }
-
-      if (amountPaise < 100) {
-        return res.status(400).json({ error: "Order amount must be at least ₹1." });
-      }
-
-      const receipt = `rcpt_${Date.now()}_${crypto.randomBytes(3).toString("hex")}`.slice(0, 40);
-      const authHeader = `Basic ${Buffer.from(`${keyId}:${keySecret}`).toString("base64")}`;
-
-      const buyerEmailClean = sanitizeEmail(req.body?.buyerEmail);
-      const buyerNameClean = sanitizeStr(req.body?.buyerName, 120);
-      const buyerPhoneClean = sanitizeStr(req.body?.buyerPhone, 20);
-      const shippingAddressClean = sanitizeStr(req.body?.shippingAddress, 250);
-      const normalizedItems = rawItems
-        .map((item: any) => ({
-          bookId: sanitizeStr(item?.bookId, 64),
-          quantity: Math.max(1, Math.min(99, Math.round(Number(item?.quantity || 1)))),
-        }))
-        .filter((item: { bookId: string; quantity: number }) => Boolean(SERVER_BOOK_CATALOG[item.bookId]));
-      const itemsCompact = normalizedItems
-        .map((i: { bookId: string; quantity: number }) => `${i.bookId}:${i.quantity}`)
-        .join(",")
-        .slice(0, 200);
-
-      const rzpResponse = await fetch("https://api.razorpay.com/v1/orders", {
-        method: "POST",
-        headers: {
-          Authorization: authHeader,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({
-          amount: amountPaise,
-          currency: "INR",
-          receipt,
-          payment_capture: 1,
-          notes: {
-            buyerEmail: buyerEmailClean || String(req.body?.buyerEmail || "").slice(0, 200),
-            buyerName: buyerNameClean,
-            buyerPhone: buyerPhoneClean,
-            shippingAddress: shippingAddressClean,
-            bookSummary: summaryParts.join(", ").slice(0, 250),
-            itemsCompact,
-          },
-        }),
+    if (!keyId || !keySecret) {
+      return res.status(500).json({
+        error:
+          "Razorpay credentials are not configured on the server. Set RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET.",
       });
-
-      const rzpData = await rzpResponse.json().catch(() => ({}));
-      if (!rzpResponse.ok || !rzpData.id) {
-        const message =
-          rzpData?.error?.description ||
-          rzpData?.error?.reason ||
-          "Failed to create Razorpay order.";
-        return res.status(rzpResponse.status || 502).json({ error: message });
-      }
-
-      if (pendingRazorpayCheckouts.size >= 500) {
-        const oldestKey = pendingRazorpayCheckouts.keys().next().value;
-        if (oldestKey) pendingRazorpayCheckouts.delete(oldestKey);
-      }
-      pendingRazorpayCheckouts.set(String(rzpData.id), {
-        items: normalizedItems,
-        buyerName: buyerNameClean || "Reader",
-        buyerEmail: buyerEmailClean || "",
-        buyerPhone: buyerPhoneClean || undefined,
-        shippingAddress: shippingAddressClean || "",
-        createdAtMs: Date.now(),
-      });
-
-      return res.json({
-        keyId,
-        razorpayOrderId: rzpData.id,
-        amount: rzpData.amount,
-        currency: rzpData.currency || "INR",
-      });
-    } catch (err: any) {
-      console.error("Razorpay create-order error:", err);
-      return res
-        .status(500)
-        .json({ error: err?.message || "Internal server error creating Razorpay order." });
     }
-  });
 
-  app.post("/api/payments/razorpay/verify", async (req, res) => {
-    try {
-      const { keyId, keySecret } = getRazorpayCredentials();
+    const rawItems = Array.isArray(req.body?.items) ? req.body.items : [];
+    if (rawItems.length === 0) {
+      return res.status(400).json({ error: "No book items provided for payment." });
+    }
 
-      if (!keyId || !keySecret) {
-        return res.status(500).json({
-          error: "Razorpay credentials are not configured on the server.",
-        });
+    let amountPaise = 0;
+    const summaryParts: string[] = [];
+
+    for (const item of rawItems) {
+      const bookId = String(item?.bookId || "").trim();
+      const catalogEntry = SERVER_BOOK_CATALOG[bookId];
+      if (!catalogEntry) {
+        return res.status(400).json({ error: `Unknown book item: ${bookId}` });
+      }
+      const qty = Math.max(1, Math.min(99, Math.round(Number(item?.quantity || 1))));
+      amountPaise += catalogEntry.pricePaise * qty;
+      summaryParts.push(`${catalogEntry.title} x${qty}`);
+    }
+
+    if (amountPaise < 100) {
+      return res.status(400).json({ error: "Order amount must be at least ₹1." });
+    }
+
+    const receipt = `rcpt_${Date.now()}_${crypto.randomBytes(3).toString("hex")}`.slice(0, 40);
+    const authHeader = `Basic ${Buffer.from(`${keyId}:${keySecret}`).toString("base64")}`;
+
+    const buyerEmailClean = sanitizeEmail(req.body?.buyerEmail);
+    const buyerNameClean = sanitizeStr(req.body?.buyerName, 120);
+    const buyerPhoneClean = sanitizeStr(req.body?.buyerPhone, 20);
+    const shippingAddressClean = sanitizeStr(req.body?.shippingAddress, 250);
+    const normalizedItems = rawItems
+      .map((item: any) => ({
+        bookId: sanitizeStr(item?.bookId, 64),
+        quantity: Math.max(1, Math.min(99, Math.round(Number(item?.quantity || 1)))),
+      }))
+      .filter((item: { bookId: string; quantity: number }) => Boolean(SERVER_BOOK_CATALOG[item.bookId]));
+    const itemsCompact = normalizedItems
+      .map((i: { bookId: string; quantity: number }) => `${i.bookId}:${i.quantity}`)
+      .join(",")
+      .slice(0, 200);
+
+    const rzpResponse = await fetch("https://api.razorpay.com/v1/orders", {
+      method: "POST",
+      headers: {
+        Authorization: authHeader,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        amount: amountPaise,
+        currency: "INR",
+        receipt,
+        payment_capture: 1,
+        notes: {
+          buyerEmail: buyerEmailClean || String(req.body?.buyerEmail || "").slice(0, 200),
+          buyerName: buyerNameClean,
+          buyerPhone: buyerPhoneClean,
+          shippingAddress: shippingAddressClean,
+          bookSummary: summaryParts.join(", ").slice(0, 250),
+          itemsCompact,
+        },
+      }),
+    });
+
+    const rzpData = await rzpResponse.json().catch(() => ({}));
+    if (!rzpResponse.ok || !rzpData.id) {
+      const message =
+        rzpData?.error?.description ||
+        rzpData?.error?.reason ||
+        "Failed to create Razorpay order.";
+      return res.status(rzpResponse.status || 502).json({ error: message });
+    }
+
+    if (pendingRazorpayCheckouts.size >= 500) {
+      const oldestKey = pendingRazorpayCheckouts.keys().next().value;
+      if (oldestKey) pendingRazorpayCheckouts.delete(oldestKey);
+    }
+    pendingRazorpayCheckouts.set(String(rzpData.id), {
+      items: normalizedItems,
+      buyerName: buyerNameClean || "Reader",
+      buyerEmail: buyerEmailClean || "",
+      buyerPhone: buyerPhoneClean || undefined,
+      shippingAddress: shippingAddressClean || "",
+      createdAtMs: Date.now(),
+    });
+
+    return res.json({
+      keyId,
+      razorpayOrderId: rzpData.id,
+      amount: rzpData.amount,
+      currency: rzpData.currency || "INR",
+    });
+  } catch (err: any) {
+    console.error("Razorpay create-order error:", err);
+    return res
+      .status(500)
+      .json({ error: err?.message || "Internal server error creating Razorpay order." });
+  }
+});
+
+app.post("/api/payments/razorpay/verify", async (req, res) => {
+  try {
+    const { keyId, keySecret } = getRazorpayCredentials();
+
+    if (!keyId || !keySecret) {
+      return res.status(500).json({
+        error: "Razorpay credentials are not configured on the server.",
+      });
+    }
+
+    const razorpayOrderId = String(req.body?.razorpay_order_id || "").trim();
+    const razorpayPaymentId = String(req.body?.razorpay_payment_id || "").trim();
+    const razorpaySignature = String(req.body?.razorpay_signature || "").trim();
+
+    if (!razorpayOrderId || !razorpayPaymentId || !razorpaySignature) {
+      return res.status(400).json({ error: "Incomplete Razorpay payment verification payload." });
+    }
+
+    const expectedSignature = crypto
+      .createHmac("sha256", keySecret)
+      .update(`${razorpayOrderId}|${razorpayPaymentId}`)
+      .digest("hex");
+
+    if (!safeEqual(expectedSignature, razorpaySignature)) {
+      return res.status(400).json({ error: "Invalid Razorpay payment signature." });
+    }
+
+    let paymentStatus: PaymentStatus = "paid";
+    let paymentMethod: string | undefined;
+
+    const authHeader = `Basic ${Buffer.from(`${keyId}:${keySecret}`).toString("base64")}`;
+    const paymentRes = await fetch(
+      `https://api.razorpay.com/v1/payments/${encodeURIComponent(razorpayPaymentId)}`,
+      {
+        headers: { Authorization: authHeader },
+      }
+    );
+
+    if (paymentRes.ok) {
+      let paymentData = await paymentRes.json();
+      if (paymentData.order_id && paymentData.order_id !== razorpayOrderId) {
+        return res.status(400).json({ error: "Razorpay payment order ID mismatch." });
+      }
+      if (paymentData.status === "failed") {
+        return res.status(400).json({ error: "Payment failed at Razorpay gateway." });
       }
 
-      const razorpayOrderId = String(req.body?.razorpay_order_id || "").trim();
-      const razorpayPaymentId = String(req.body?.razorpay_payment_id || "").trim();
-      const razorpaySignature = String(req.body?.razorpay_signature || "").trim();
-
-      if (!razorpayOrderId || !razorpayPaymentId || !razorpaySignature) {
-        return res.status(400).json({ error: "Incomplete Razorpay payment verification payload." });
+      if (paymentData.status === "authorized" && typeof paymentData.amount === "number") {
+        try {
+          const captureRes = await fetch(
+            `https://api.razorpay.com/v1/payments/${encodeURIComponent(razorpayPaymentId)}/capture`,
+            {
+              method: "POST",
+              headers: {
+                Authorization: authHeader,
+                "Content-Type": "application/json",
+              },
+              body: JSON.stringify({
+                amount: paymentData.amount,
+                currency: paymentData.currency || "INR",
+              }),
+            }
+          );
+          if (captureRes.ok) {
+            const capturedData = await captureRes.json().catch(() => null);
+            if (capturedData && capturedData.status) {
+              paymentData = capturedData;
+            }
+          } else {
+            const errBody = await captureRes.text().catch(() => "");
+            console.warn("Razorpay explicit capture returned non-OK:", captureRes.status, errBody.slice(0, 200));
+          }
+        } catch (captureErr) {
+          console.warn("Razorpay explicit capture error:", captureErr);
+        }
       }
 
+      paymentStatus = normalizeRazorpayPaymentStatus(
+        paymentData.status,
+        paymentData.amount,
+        paymentData.amount_refunded
+      );
+      paymentMethod = paymentData.method ? String(paymentData.method) : undefined;
+      recordWebhookPaymentUpdate(razorpayPaymentId, paymentStatus, paymentMethod, razorpayOrderId);
+    }
+
+    return res.json({
+      verified: true,
+      razorpayOrderId,
+      razorpayPaymentId,
+      paymentStatus,
+      paymentMethod,
+    });
+  } catch (err: any) {
+    console.error("Razorpay verify error:", err);
+    return res
+      .status(500)
+      .json({ error: err?.message || "Internal server error verifying Razorpay payment." });
+  }
+});
+
+app.post("/api/payments/razorpay/webhook", (req: express.Request & { rawBody?: Buffer }, res) => {
+  try {
+    const webhookSecret = process.env.RAZORPAY_WEBHOOK_SECRET || "";
+    if (webhookSecret) {
+      const signature = String(req.headers["x-razorpay-signature"] || "").trim();
+      const rawPayload = req.rawBody || Buffer.from(JSON.stringify(req.body || {}), "utf8");
       const expectedSignature = crypto
-        .createHmac("sha256", keySecret)
-        .update(`${razorpayOrderId}|${razorpayPaymentId}`)
+        .createHmac("sha256", webhookSecret)
+        .update(rawPayload)
         .digest("hex");
 
-      if (!safeEqual(expectedSignature, razorpaySignature)) {
-        return res.status(400).json({ error: "Invalid Razorpay payment signature." });
+      if (!signature || !safeEqual(expectedSignature, signature)) {
+        return res.status(400).json({ error: "Invalid Razorpay webhook signature." });
       }
-
-      let paymentStatus: PaymentStatus = "paid";
-      let paymentMethod: string | undefined;
-
-      const authHeader = `Basic ${Buffer.from(`${keyId}:${keySecret}`).toString("base64")}`;
-      const paymentRes = await fetch(
-        `https://api.razorpay.com/v1/payments/${encodeURIComponent(razorpayPaymentId)}`,
-        {
-          headers: { Authorization: authHeader },
-        }
-      );
-
-      if (paymentRes.ok) {
-        let paymentData = await paymentRes.json();
-        if (paymentData.order_id && paymentData.order_id !== razorpayOrderId) {
-          return res.status(400).json({ error: "Razorpay payment order ID mismatch." });
-        }
-        if (paymentData.status === "failed") {
-          return res.status(400).json({ error: "Payment failed at Razorpay gateway." });
-        }
-
-        // Guarantee capture: if Razorpay left the payment in "authorized" state, explicitly capture it now
-        // so funds settle directly into Sanjana's linked Razorpay bank account instead of auto-refunding.
-        if (paymentData.status === "authorized" && typeof paymentData.amount === "number") {
-          try {
-            const captureRes = await fetch(
-              `https://api.razorpay.com/v1/payments/${encodeURIComponent(razorpayPaymentId)}/capture`,
-              {
-                method: "POST",
-                headers: {
-                  Authorization: authHeader,
-                  "Content-Type": "application/json",
-                },
-                body: JSON.stringify({
-                  amount: paymentData.amount,
-                  currency: paymentData.currency || "INR",
-                }),
-              }
-            );
-            if (captureRes.ok) {
-              const capturedData = await captureRes.json().catch(() => null);
-              if (capturedData && capturedData.status) {
-                paymentData = capturedData;
-              }
-            } else {
-              const errBody = await captureRes.text().catch(() => "");
-              console.warn("Razorpay explicit capture returned non-OK:", captureRes.status, errBody.slice(0, 200));
-            }
-          } catch (captureErr) {
-            console.warn("Razorpay explicit capture error:", captureErr);
-          }
-        }
-
-        paymentStatus = normalizeRazorpayPaymentStatus(
-          paymentData.status,
-          paymentData.amount,
-          paymentData.amount_refunded
-        );
-        paymentMethod = paymentData.method ? String(paymentData.method) : undefined;
-        recordWebhookPaymentUpdate(razorpayPaymentId, paymentStatus, paymentMethod, razorpayOrderId);
-      }
-
-      return res.json({
-        verified: true,
-        razorpayOrderId,
-        razorpayPaymentId,
-        paymentStatus,
-        paymentMethod,
-      });
-    } catch (err: any) {
-      console.error("Razorpay verify error:", err);
-      return res
-        .status(500)
-        .json({ error: err?.message || "Internal server error verifying Razorpay payment." });
     }
-  });
 
-  // Razorpay Webhook receiver for real-time asynchronous payment updates
-  app.post("/api/payments/razorpay/webhook", (req: express.Request & { rawBody?: Buffer }, res) => {
-    try {
-      const webhookSecret = process.env.RAZORPAY_WEBHOOK_SECRET || "";
-      if (webhookSecret) {
-        const signature = String(req.headers["x-razorpay-signature"] || "").trim();
-        const rawPayload = req.rawBody || Buffer.from(JSON.stringify(req.body || {}), "utf8");
-        const expectedSignature = crypto
-          .createHmac("sha256", webhookSecret)
-          .update(rawPayload)
-          .digest("hex");
+    const event = String(req.body?.event || "").trim();
+    const paymentEntity = req.body?.payload?.payment?.entity;
+    const refundEntity = req.body?.payload?.refund?.entity;
 
-        if (!signature || !safeEqual(expectedSignature, signature)) {
-          return res.status(400).json({ error: "Invalid Razorpay webhook signature." });
-        }
-      }
+    let updatedPaymentId = "";
+    let updatedStatus: PaymentStatus | null = null;
+    let updatedMethod: string | undefined;
 
-      const event = String(req.body?.event || "").trim();
-      const paymentEntity = req.body?.payload?.payment?.entity;
-      const refundEntity = req.body?.payload?.refund?.entity;
-
-      let updatedPaymentId = "";
-      let updatedStatus: PaymentStatus | null = null;
-      let updatedMethod: string | undefined;
-
-      if (event.startsWith("refund.") && refundEntity?.payment_id) {
-        updatedPaymentId = String(refundEntity.payment_id);
-        updatedStatus = "refunded";
-        updatedMethod = paymentEntity?.method ? String(paymentEntity.method) : undefined;
-        recordWebhookPaymentUpdate(
-          updatedPaymentId,
-          updatedStatus,
-          updatedMethod,
-          paymentEntity?.order_id ? String(paymentEntity.order_id) : undefined
-        );
-      } else if (paymentEntity?.id) {
-        updatedPaymentId = String(paymentEntity.id);
-        updatedStatus = normalizeRazorpayPaymentStatus(
-          paymentEntity.status ||
-            (event === "payment.captured" || event === "order.paid"
-              ? "captured"
-              : event === "payment.authorized"
-              ? "authorized"
-              : event === "payment.failed"
-              ? "failed"
-              : "paid"),
-          paymentEntity.amount,
-          paymentEntity.amount_refunded
-        );
-        updatedMethod = paymentEntity.method ? String(paymentEntity.method) : undefined;
-        recordWebhookPaymentUpdate(
-          updatedPaymentId,
-          updatedStatus,
-          updatedMethod,
-          paymentEntity.order_id ? String(paymentEntity.order_id) : undefined
-        );
-      }
-
-      if (updatedPaymentId && updatedStatus) {
-        const matchedOrder = storeDb.orders.find(
-          (o) => o.razorpayPaymentId === updatedPaymentId
-        );
-        if (matchedOrder) {
-          matchedOrder.paymentStatus = updatedStatus;
-          const matchingActivity = storeDb.activityLogs.find(
-            (r) => r.eventType === "ORDER_PLACED" && r.orderId === matchedOrder.orderId
-          );
-          if (
-            matchingActivity &&
-            (isGenericPaymentActivityStatus(matchingActivity.status) ||
-              updatedStatus === "refunded" ||
-              updatedStatus === "failed")
-          ) {
-            matchingActivity.status = formatPaymentActivityStatus(
-              updatedStatus,
-              updatedPaymentId,
-              updatedMethod
-            );
-            matchingActivity.syncedToSheet = false;
-          }
-          saveStore();
-          if (storeDb.sheetWebhookUrl) {
-            void pushOrdersToSheetWebhook([matchedOrder]);
-          }
-        }
-      }
-
-      return res.json({ received: true });
-    } catch (err: any) {
-      console.error("Razorpay webhook error:", err);
-      return res.status(500).json({ error: err?.message || "Webhook processing failed." });
+    if (event.startsWith("refund.") && refundEntity?.payment_id) {
+      updatedPaymentId = String(refundEntity.payment_id);
+      updatedStatus = "refunded";
+      updatedMethod = paymentEntity?.method ? String(paymentEntity.method) : undefined;
+      recordWebhookPaymentUpdate(
+        updatedPaymentId,
+        updatedStatus,
+        updatedMethod,
+        paymentEntity?.order_id ? String(paymentEntity.order_id) : undefined
+      );
+    } else if (paymentEntity?.id) {
+      updatedPaymentId = String(paymentEntity.id);
+      updatedStatus = normalizeRazorpayPaymentStatus(
+        paymentEntity.status ||
+          (event === "payment.captured" || event === "order.paid"
+            ? "captured"
+            : event === "payment.authorized"
+            ? "authorized"
+            : event === "payment.failed"
+            ? "failed"
+            : "paid"),
+        paymentEntity.amount,
+        paymentEntity.amount_refunded
+      );
+      updatedMethod = paymentEntity.method ? String(paymentEntity.method) : undefined;
+      recordWebhookPaymentUpdate(
+        updatedPaymentId,
+        updatedStatus,
+        updatedMethod,
+        paymentEntity.order_id ? String(paymentEntity.order_id) : undefined
+      );
     }
-  });
 
-  // Direct server-side Razorpay Order verification & finalization fallback.
-  // Used when UPI QR / mobile redirects or modal dismissal prevent Razorpay JS handler from firing.
-  app.post("/api/payments/razorpay/finalize-by-order", async (req, res) => {
-    try {
-      const razorpayOrderId = sanitizeStr(req.body?.razorpayOrderId, 128);
-      if (!razorpayOrderId) {
-        return res.status(400).json({ error: "razorpayOrderId is required." });
-      }
-
-      // Fast path: already recorded in storeDb
-      const existing = storeDb.orders.find((o) => o.razorpayOrderId === razorpayOrderId);
-      if (existing) {
-        return res.json({
-          paid: true,
-          order: existing,
-          razorpayOrderId,
-          razorpayPaymentId: existing.razorpayPaymentId || "",
-          paymentStatus: existing.paymentStatus || "captured",
-          paymentMethod: existing.paymentMethod,
-          emailSent: Boolean(existing.lastEmailedStatus),
-          emailConfigured: getEmailTransportConfig().configured,
-          adminNotified: Boolean(existing.adminNotifiedAtIso),
-        });
-      }
-
-      const { keyId, keySecret } = getRazorpayCredentials();
-      if (!keyId || !keySecret) {
-        return res.status(500).json({ error: "Razorpay credentials are not configured." });
-      }
-
-      const authHeader = `Basic ${Buffer.from(`${keyId}:${keySecret}`).toString("base64")}`;
-      const paymentsRes = await fetch(
-        `https://api.razorpay.com/v1/orders/${encodeURIComponent(razorpayOrderId)}/payments`,
-        { headers: { Authorization: authHeader } }
+    if (updatedPaymentId && updatedStatus) {
+      const matchedOrder = storeDb.orders.find(
+        (o) => o.razorpayPaymentId === updatedPaymentId
       );
-      const paymentsJson = await paymentsRes.json().catch(() => ({}));
-      if (!paymentsRes.ok) {
-        return res.status(paymentsRes.status || 502).json({
-          paid: false,
-          error: paymentsJson?.error?.description || "Unable to query Razorpay order payments.",
-        });
-      }
-
-      const paymentList: any[] = (Array.isArray(paymentsJson?.items) ? paymentsJson.items : [])
-        .slice()
-        .sort((a: any, b: any) => Number(b?.created_at || 0) - Number(a?.created_at || 0));
-      const winningPayment =
-        paymentList.find((p) => p?.status === "captured") ||
-        paymentList.find((p) => p?.status === "authorized");
-
-      if (!winningPayment) {
-        const failedPayment = paymentList.find((p) => p?.status === "failed");
-        return res.json({
-          paid: false,
-          latestStatus: failedPayment ? "failed" : paymentList[0]?.status || "created",
-          error: failedPayment?.error_description || undefined,
-          errorCode: failedPayment?.error_code || undefined,
-          errorReason: failedPayment?.error_reason || undefined,
-        });
-      }
-
-      const finalPayment = await ensureCapturedRazorpayPayment(winningPayment, authHeader);
-      const paymentStatus = normalizeRazorpayPaymentStatus(
-        finalPayment.status,
-        finalPayment.amount,
-        finalPayment.amount_refunded
-      );
-      const paymentMethod = finalPayment.method ? String(finalPayment.method) : undefined;
-      const razorpayPaymentId = String(finalPayment.id || "");
-      recordWebhookPaymentUpdate(razorpayPaymentId, paymentStatus, paymentMethod, razorpayOrderId);
-
-      // Resolve buyer & items from request -> pending cache -> Razorpay order notes
-      const pending = pendingRazorpayCheckouts.get(razorpayOrderId);
-      let notes: Record<string, any> = {};
-      if (!pending || !req.body?.buyerEmail) {
-        try {
-          const rzpOrderRes = await fetch(
-            `https://api.razorpay.com/v1/orders/${encodeURIComponent(razorpayOrderId)}`,
-            { headers: { Authorization: authHeader } }
+      if (matchedOrder) {
+        matchedOrder.paymentStatus = updatedStatus;
+        const matchingActivity = storeDb.activityLogs.find(
+          (r) => r.eventType === "ORDER_PLACED" && r.orderId === matchedOrder.orderId
+        );
+        if (
+          matchingActivity &&
+          (isGenericPaymentActivityStatus(matchingActivity.status) ||
+            updatedStatus === "refunded" ||
+            updatedStatus === "failed")
+        ) {
+          matchingActivity.status = formatPaymentActivityStatus(
+            updatedStatus,
+            updatedPaymentId,
+            updatedMethod
           );
-          if (rzpOrderRes.ok) {
-            const rzpOrderData = await rzpOrderRes.json().catch(() => ({}));
-            if (rzpOrderData?.notes && typeof rzpOrderData.notes === "object") {
-              notes = rzpOrderData.notes;
-            }
-          }
-        } catch {
-          // Non-fatal
+          matchingActivity.syncedToSheet = false;
+        }
+        saveStore();
+        if (storeDb.sheetWebhookUrl) {
+          void pushOrdersToSheetWebhook([matchedOrder]);
         }
       }
+    }
 
-      const rawItems =
-        Array.isArray(req.body?.items) && req.body.items.length > 0
-          ? req.body.items
-          : pending?.items && pending.items.length > 0
-          ? pending.items
-          : parseCompactItems(notes.itemsCompact);
+    return res.json({ received: true });
+  } catch (err: any) {
+    console.error("Razorpay webhook error:", err);
+    return res.status(500).json({ error: err?.message || "Webhook processing failed." });
+  }
+});
 
-      const buyerEmail =
-        sanitizeEmail(req.body?.buyerEmail) ||
-        sanitizeEmail(pending?.buyerEmail) ||
-        sanitizeEmail(notes.buyerEmail) ||
-        sanitizeEmail(finalPayment.email) ||
-        "reader@vsanjana.com";
-      const buyerName =
-        sanitizeStr(req.body?.buyerName, 120) ||
-        pending?.buyerName ||
-        sanitizeStr(notes.buyerName, 120) ||
-        buyerEmail.split("@")[0] ||
-        "Reader";
-      const buyerPhone =
-        sanitizeStr(req.body?.buyerPhone, 20) ||
-        pending?.buyerPhone ||
-        sanitizeStr(notes.buyerPhone, 20) ||
-        sanitizeStr(finalPayment.contact, 20) ||
-        undefined;
-      const shippingAddress =
-        sanitizeStr(req.body?.shippingAddress, 500) ||
-        pending?.shippingAddress ||
-        sanitizeStr(notes.shippingAddress, 500) ||
-        "Address on file";
+app.post("/api/payments/razorpay/finalize-by-order", async (req, res) => {
+  try {
+    const razorpayOrderId = sanitizeStr(req.body?.razorpayOrderId, 128);
+    if (!razorpayOrderId) {
+      return res.status(400).json({ error: "razorpayOrderId is required." });
+    }
 
-      const recorded = await recordPaidOrderFromRazorpay({
-        razorpayOrderId,
-        razorpayPaymentId,
-        paymentStatus,
-        paymentMethod,
-        items: rawItems.length > 0 ? rawItems : [{ bookId: "dhruv-tara", quantity: 1 }],
-        buyerName,
-        buyerEmail,
-        buyerPhone,
-        shippingAddress,
-        createdAtIso:
-          typeof finalPayment.created_at === "number"
-            ? new Date(finalPayment.created_at * 1000).toISOString()
-            : undefined,
-      });
-
+    const existing = storeDb.orders.find((o) => o.razorpayOrderId === razorpayOrderId);
+    if (existing) {
       return res.json({
         paid: true,
-        order: recorded.order,
+        order: existing,
         razorpayOrderId,
-        razorpayPaymentId,
-        paymentStatus,
-        paymentMethod,
-        emailSent: recorded.emailSent,
-        emailConfigured: recorded.emailConfigured,
-        emailReason: recorded.emailReason,
-        adminNotified: recorded.adminNotified,
-      });
-    } catch (err: any) {
-      console.error("Razorpay finalize-by-order error:", err);
-      return res.status(500).json({
-        paid: false,
-        error: err?.message || "Failed to verify Razorpay order payment status.",
+        razorpayPaymentId: existing.razorpayPaymentId || "",
+        paymentStatus: existing.paymentStatus || "captured",
+        paymentMethod: existing.paymentMethod,
+        emailSent: Boolean(existing.lastEmailedStatus),
+        emailConfigured: getEmailTransportConfig().configured,
+        adminNotified: Boolean(existing.adminNotifiedAtIso),
       });
     }
-  });
 
-  // Admin-only batch payment status refresh + live Razorpay order reconciliation
-  app.post("/api/payments/razorpay/sync-statuses", async (req, res) => {
-    try {
-      const adminToken = extractBearerToken(req);
-      if (!isValidAdminToken(adminToken)) {
-        return res.status(401).json({ error: "Valid Admin session token is required." });
-      }
+    const { keyId, keySecret } = getRazorpayCredentials();
+    if (!keyId || !keySecret) {
+      return res.status(500).json({ error: "Razorpay credentials are not configured." });
+    }
 
-      const { keyId, keySecret } = getRazorpayCredentials();
-      if (!keyId || !keySecret) {
-        return res.status(500).json({
-          error: "Razorpay credentials are not configured on the server.",
-        });
-      }
+    const authHeader = `Basic ${Buffer.from(`${keyId}:${keySecret}`).toString("base64")}`;
+    const paymentsRes = await fetch(
+      `https://api.razorpay.com/v1/orders/${encodeURIComponent(razorpayOrderId)}/payments`,
+      { headers: { Authorization: authHeader } }
+    );
+    const paymentsJson = await paymentsRes.json().catch(() => ({}));
+    if (!paymentsRes.ok) {
+      return res.status(paymentsRes.status || 502).json({
+        paid: false,
+        error: paymentsJson?.error?.description || "Unable to query Razorpay order payments.",
+      });
+    }
 
-      const authHeader = `Basic ${Buffer.from(`${keyId}:${keySecret}`).toString("base64")}`;
-      const statuses: Record<string, { status: PaymentStatus; method?: string }> = {};
-      let updatedCount = 0;
-      let importedCount = 0;
-      const changedOrders: StoredOrder[] = [];
+    const paymentList: any[] = (Array.isArray(paymentsJson?.items) ? paymentsJson.items : [])
+      .slice()
+      .sort((a: any, b: any) => Number(b?.created_at || 0) - Number(a?.created_at || 0));
+    const winningPayment =
+      paymentList.find((p) => p?.status === "captured") ||
+      paymentList.find((p) => p?.status === "authorized");
 
-      // 1) Refresh statuses for orders already stored locally
-      const ordersWithPayments = storeDb.orders.filter((o) => Boolean(o.razorpayPaymentId));
-      const uniqueIds = Array.from(
-        new Set(
-          ordersWithPayments
-            .map((o) => o.razorpayPaymentId || "")
-            .filter((id) => id.length > 0 && /^[a-zA-Z0-9_\-]+$/.test(id))
-        )
-      ).slice(0, 50);
+    if (!winningPayment) {
+      const failedPayment = paymentList.find((p) => p?.status === "failed");
+      return res.json({
+        paid: false,
+        latestStatus: failedPayment ? "failed" : paymentList[0]?.status || "created",
+        error: failedPayment?.error_description || undefined,
+        errorCode: failedPayment?.error_code || undefined,
+        errorReason: failedPayment?.error_reason || undefined,
+      });
+    }
 
-      const batchSize = 5;
-      for (let i = 0; i < uniqueIds.length; i += batchSize) {
-        const chunk = uniqueIds.slice(i, i + batchSize);
-        await Promise.all(
-          chunk.map(async (paymentId) => {
-            try {
-              const paymentRes = await fetch(
-                `https://api.razorpay.com/v1/payments/${encodeURIComponent(paymentId)}`,
-                { headers: { Authorization: authHeader } }
-              );
-              if (paymentRes.ok) {
-                const rawPaymentData = await paymentRes.json();
-                const paymentData = await ensureCapturedRazorpayPayment(rawPaymentData, authHeader);
-                const status = normalizeRazorpayPaymentStatus(
-                  paymentData.status,
-                  paymentData.amount,
-                  paymentData.amount_refunded
-                );
-                const method = paymentData.method ? String(paymentData.method) : undefined;
-                statuses[paymentId] = { status, method };
-                recordWebhookPaymentUpdate(
-                  paymentId,
-                  status,
-                  method,
-                  paymentData.order_id ? String(paymentData.order_id) : undefined
-                );
-                return;
-              }
-            } catch {
-              // Fall back to webhook cache below
-            }
+    const finalPayment = await ensureCapturedRazorpayPayment(winningPayment, authHeader);
+    const paymentStatus = normalizeRazorpayPaymentStatus(
+      finalPayment.status,
+      finalPayment.amount,
+      finalPayment.amount_refunded
+    );
+    const paymentMethod = finalPayment.method ? String(finalPayment.method) : undefined;
+    const razorpayPaymentId = String(finalPayment.id || "");
+    recordWebhookPaymentUpdate(razorpayPaymentId, paymentStatus, paymentMethod, razorpayOrderId);
 
-            const cached = recentWebhookPaymentUpdates.get(paymentId);
-            if (cached) {
-              statuses[paymentId] = {
-                status: normalizeRazorpayPaymentStatus(cached.status),
-                method: cached.method,
-              };
-            }
-          })
-        );
-      }
-
-      for (const order of ordersWithPayments) {
-        const pid = order.razorpayPaymentId;
-        if (!pid || !statuses[pid]) continue;
-        const live = statuses[pid];
-        if (order.paymentStatus !== live.status || (live.method && order.paymentMethod !== live.method)) {
-          order.paymentStatus = live.status;
-          if (live.method) order.paymentMethod = live.method;
-          updatedCount += 1;
-          changedOrders.push(order);
-
-          const matchingActivity = storeDb.activityLogs.find(
-            (r) => r.eventType === "ORDER_PLACED" && r.orderId === order.orderId
-          );
-          if (
-            matchingActivity &&
-            (isGenericPaymentActivityStatus(matchingActivity.status) ||
-              live.status === "refunded" ||
-              live.status === "failed")
-          ) {
-            matchingActivity.status = formatPaymentActivityStatus(
-              live.status,
-              pid,
-              live.method
-            );
-            matchingActivity.syncedToSheet = false;
-          }
-        }
-      }
-
-      // 2) Reconcile any recent live Razorpay payments that succeeded after last clear
-      //    (e.g. customer paid via UPI QR/app and closed tab before browser handler ran)
-      let blockedRiskCount = 0;
-      let lastBlockedReason: string | undefined;
-
+    const pending = pendingRazorpayCheckouts.get(razorpayOrderId);
+    let notes: Record<string, any> = {};
+    if (!pending || !req.body?.buyerEmail) {
       try {
-        const minEpoch =
-          typeof storeDb.lastClearedAtEpoch === "number"
-            ? storeDb.lastClearedAtEpoch
-            : Math.floor(Date.now() / 1000) - 7200;
-        const listRes = await fetch(
-          `https://api.razorpay.com/v1/payments?count=30`,
+        const rzpOrderRes = await fetch(
+          `https://api.razorpay.com/v1/orders/${encodeURIComponent(razorpayOrderId)}`,
           { headers: { Authorization: authHeader } }
         );
-        const listJson = await listRes.json().catch(() => ({}));
-        if (listRes.ok) {
-          const allPayments: any[] = Array.isArray(listJson?.items) ? listJson.items : [];
-          const recentPayments = allPayments.filter(
-            (p) => typeof p?.created_at !== "number" || p.created_at >= minEpoch
-          );
-
-          for (const rawPay of recentPayments) {
-            if (rawPay?.status === "failed" && rawPay?.error_reason === "payment_risk_check_failed") {
-              blockedRiskCount += 1;
-              if (!lastBlockedReason && rawPay?.error_description) {
-                lastBlockedReason = String(rawPay.error_description);
-              }
-            }
-            if (rawPay?.status !== "captured" && rawPay?.status !== "authorized") continue;
-            const pid = String(rawPay.id || "").trim();
-            const rzpOrderId = String(rawPay.order_id || "").trim();
-            if (!pid) continue;
-            const alreadyRecorded = storeDb.orders.some(
-              (o) => o.razorpayPaymentId === pid || (rzpOrderId && o.razorpayOrderId === rzpOrderId)
-            );
-            if (alreadyRecorded) continue;
-
-            const capturedPay = await ensureCapturedRazorpayPayment(rawPay, authHeader);
-            const payStatus = normalizeRazorpayPaymentStatus(
-              capturedPay.status,
-              capturedPay.amount,
-              capturedPay.amount_refunded
-            );
-            const payMethod = capturedPay.method ? String(capturedPay.method) : undefined;
-            statuses[pid] = { status: payStatus, method: payMethod };
-
-            const pending = rzpOrderId ? pendingRazorpayCheckouts.get(rzpOrderId) : undefined;
-            let notes: Record<string, any> =
-              capturedPay?.notes && typeof capturedPay.notes === "object" ? capturedPay.notes : {};
-            if (rzpOrderId && (!notes.buyerEmail || !notes.buyerName)) {
-              try {
-                const ordRes = await fetch(
-                  `https://api.razorpay.com/v1/orders/${encodeURIComponent(rzpOrderId)}`,
-                  { headers: { Authorization: authHeader } }
-                );
-                if (ordRes.ok) {
-                  const ordJson = await ordRes.json().catch(() => ({}));
-                  if (ordJson?.notes && typeof ordJson.notes === "object") {
-                    notes = { ...ordJson.notes, ...notes };
-                  }
-                }
-              } catch {
-                // Non-fatal
-              }
-            }
-
-            const parsedItems =
-              pending?.items && pending.items.length > 0
-                ? pending.items
-                : parseCompactItems(notes.itemsCompact);
-            const unitPaise = SERVER_BOOK_CATALOG["dhruv-tara"]?.pricePaise || 19900;
-            const qtyFallback =
-              typeof capturedPay.amount === "number" && capturedPay.amount >= unitPaise
-                ? Math.max(1, Math.min(99, Math.round(capturedPay.amount / unitPaise)))
-                : 1;
-            const resolvedItems =
-              parsedItems.length > 0
-                ? parsedItems
-                : [{ bookId: "dhruv-tara", quantity: qtyFallback }];
-
-            const buyerEmail =
-              sanitizeEmail(pending?.buyerEmail) ||
-              sanitizeEmail(notes.buyerEmail) ||
-              sanitizeEmail(capturedPay.email) ||
-              "reader@vsanjana.com";
-            const buyerName =
-              pending?.buyerName ||
-              sanitizeStr(notes.buyerName, 120) ||
-              buyerEmail.split("@")[0] ||
-              "Reader";
-            const buyerPhone =
-              pending?.buyerPhone ||
-              sanitizeStr(notes.buyerPhone, 20) ||
-              sanitizeStr(capturedPay.contact, 20) ||
-              undefined;
-            const shippingAddress =
-              pending?.shippingAddress ||
-              sanitizeStr(notes.shippingAddress, 500) ||
-              "Address on file";
-
-            const recorded = await recordPaidOrderFromRazorpay({
-              razorpayOrderId: rzpOrderId,
-              razorpayPaymentId: pid,
-              paymentStatus: payStatus,
-              paymentMethod: payMethod,
-              items: resolvedItems,
-              buyerName,
-              buyerEmail,
-              buyerPhone,
-              shippingAddress,
-              createdAtIso:
-                typeof capturedPay.created_at === "number"
-                  ? new Date(capturedPay.created_at * 1000).toISOString()
-                  : undefined,
-              sendEmails: false,
-            });
-            if (recorded.createdNew) {
-              importedCount += 1;
-              changedOrders.push(recorded.order);
-            }
+        if (rzpOrderRes.ok) {
+          const rzpOrderData = await rzpOrderRes.json().catch(() => ({}));
+          if (rzpOrderData?.notes && typeof rzpOrderData.notes === "object") {
+            notes = rzpOrderData.notes;
           }
-        }
-      } catch (reconcileErr: any) {
-        console.warn("Razorpay live payment reconciliation warning:", reconcileErr);
-      }
-
-      if (updatedCount > 0 || importedCount > 0) {
-        saveStore();
-        if (storeDb.sheetWebhookUrl && changedOrders.length > 0) {
-          void pushOrdersToSheetWebhook(changedOrders);
-        }
-      }
-
-      return res.json({
-        statuses,
-        updatedCount,
-        importedCount,
-        blockedRiskCount,
-        lastBlockedReason,
-        orders: storeDb.orders,
-        activityLogs: storeDb.activityLogs,
-      });
-    } catch (err: any) {
-      console.error("Razorpay sync-statuses error:", err);
-      return res
-        .status(500)
-        .json({ error: err?.message || "Failed to sync payment statuses from Razorpay." });
-    }
-  });
-
-  // --- Email Transport Status Endpoint ---
-  app.get("/api/orders/email-status", (req, res) => {
-    const adminToken = extractBearerToken(req);
-    if (!isValidAdminToken(adminToken)) {
-      return res.status(401).json({ error: "Valid Admin session token is required." });
-    }
-    const cfg = getEmailTransportConfig();
-    return res.json({
-      configured: cfg.configured,
-      provider: cfg.provider,
-      from: cfg.from,
-    });
-  });
-
-  // --- Short Stories Helpers & Endpoints (Public Read, Admin-Only Extract / Publish / Delete) ---
-  const CURATED_STORY_IMAGES = [
-    "https://images.unsplash.com/photo-1519681393784-d120267933ba?auto=format&fit=crop&q=80&w=1000",
-    "https://images.unsplash.com/photo-1518709268805-4e9042af9f23?auto=format&fit=crop&q=80&w=1000",
-    "https://images.unsplash.com/photo-1474932430478-367dbb6832c1?auto=format&fit=crop&q=80&w=1000",
-    "https://images.unsplash.com/photo-1507842217343-583bb7270b66?auto=format&fit=crop&q=80&w=1000",
-  ];
-
-  function slugifyStoryId(title: string, fallback = "story"): string {
-    const base = title
-      .toLowerCase()
-      .replace(/[^a-z0-9]+/g, "-")
-      .replace(/^-+|-+$/g, "")
-      .slice(0, 64);
-    const clean = base || `${fallback}-${Date.now()}`;
-    return clean;
-  }
-
-  function countWords(text: string): number {
-    return text
-      .trim()
-      .split(/\s+/)
-      .filter(Boolean).length;
-  }
-
-  function estimateReadLength(text: string): string {
-    const words = countWords(text);
-    const mins = Math.max(1, Math.round(words / 200));
-    return `${mins} MIN READ`;
-  }
-
-  function stripRtfFormatting(rtf: string): string {
-    return rtf
-      .replace(/\\par[d]?/g, "\n\n")
-      .replace(/\\line/g, "\n")
-      .replace(/\\'([0-9a-fA-F]{2})/g, (_, hex) => String.fromCharCode(parseInt(hex, 16)))
-      .replace(/\{\\\*?[^{}]*\}/g, "")
-      .replace(/\\[a-zA-Z]+-?\d* ?/g, "")
-      .replace(/[{}]/g, "")
-      .trim();
-  }
-
-  function stripHtmlFormatting(html: string): string {
-    return html
-      .replace(/<style[\s\S]*?<\/style>/gi, " ")
-      .replace(/<script[\s\S]*?<\/script>/gi, " ")
-      .replace(/<\/(p|div|h1|h2|h3|h4|h5|h6|li|blockquote|section|article)>/gi, "\n\n")
-      .replace(/<br\s*\/?>/gi, "\n")
-      .replace(/<hr\s*\/?>/gi, "\n\n***\n\n")
-      .replace(/<[^>]+>/g, "")
-      .replace(/&nbsp;/gi, " ")
-      .replace(/&amp;/gi, "&")
-      .replace(/&lt;/gi, "<")
-      .replace(/&gt;/gi, ">")
-      .replace(/&quot;/gi, '"')
-      .replace(/&#39;|&apos;/gi, "'")
-      .trim();
-  }
-
-  function normalizeStoryContent(raw: string): string {
-    const normalizedNewlines = raw
-      .replace(/^\uFEFF/, "")
-      .replace(/\r\n/g, "\n")
-      .replace(/\r/g, "\n")
-      .trim();
-    if (!normalizedNewlines) return "";
-
-    const rawBlocks = normalizedNewlines.split(/\n{2,}/);
-    const paragraphs: string[] = [];
-
-    for (const block of rawBlocks) {
-      const trimmedBlock = block.trim();
-      if (!trimmedBlock) continue;
-
-      if (/^(\*{3,}|-{3,}|_{3,}|~\s*~\s*~|\*\s+\*\s+\*)$/.test(trimmedBlock)) {
-        paragraphs.push("***");
-        continue;
-      }
-
-      const lines = trimmedBlock
-        .split("\n")
-        .map((l) => l.trim())
-        .filter(Boolean);
-
-      if (lines.length === 1) {
-        const cleanedLine = lines[0].replace(/^#{1,6}\s+/, "").trim();
-        if (cleanedLine) paragraphs.push(cleanedLine);
-      } else {
-        // Preserve short dialogue / poetic lines as separate paragraphs; join hard-wrapped prose lines
-        const avgLen = lines.reduce((sum, l) => sum + l.length, 0) / lines.length;
-        const looksLikeHardWrap =
-          lines.length >= 3 &&
-          avgLen >= 52 &&
-          lines.slice(0, -1).every((l) => l.length >= 42 && !/[.!?…"”]$/.test(l));
-
-        if (looksLikeHardWrap) {
-          paragraphs.push(lines.join(" ").replace(/\s+/g, " ").trim());
-        } else {
-          for (const line of lines) {
-            if (/^(\*{3,}|-{3,}|_{3,}|\*\s+\*\s+\*)$/.test(line)) {
-              paragraphs.push("***");
-            } else {
-              const cleaned = line.replace(/^#{1,6}\s+/, "").trim();
-              if (cleaned) paragraphs.push(cleaned);
-            }
-          }
-        }
-      }
-    }
-
-    return paragraphs.join("\n\n").slice(0, 120_000);
-  }
-
-  function pickDefaultStoryImage(seed: string): string {
-    let hash = 0;
-    for (let i = 0; i < seed.length; i += 1) {
-      hash = (hash * 31 + seed.charCodeAt(i)) >>> 0;
-    }
-    return CURATED_STORY_IMAGES[hash % CURATED_STORY_IMAGES.length];
-  }
-
-  function buildDeterministicStoryDraft(rawText: string, fileName: string): StoredShortStory {
-    const cleanedRawText = rawText.replace(/^\uFEFF/, "");
-    const baseFileTitle = fileName
-      .replace(/\.[^/.]+$/, "")
-      .replace(/[_\-]+/g, " ")
-      .replace(/\s+/g, " ")
-      .trim();
-
-    // Check if the uploaded file is structured JSON containing story fields
-    if (fileName.toLowerCase().endsWith(".json") || cleanedRawText.trim().startsWith("{")) {
-      try {
-        const parsed = JSON.parse(cleanedRawText);
-        if (parsed && typeof parsed === "object" && typeof parsed.content === "string") {
-          const content = normalizeStoryContent(parsed.content);
-          const title = sanitizeStr(parsed.title || baseFileTitle || "UNTITLED STORY", 160).toUpperCase();
-          const subtitle = sanitizeStr(parsed.subtitle || "A Short Story by V Sanjana", 240);
-          const excerpt = sanitizeStr(
-            parsed.excerpt || content.split("\n\n")[0] || title,
-            600
-          );
-          const atmosphere = sanitizeStr(parsed.atmosphere || "Atmospheric & Intimate", 80);
-          const length = sanitizeStr(parsed.length || estimateReadLength(content), 40).toUpperCase();
-          const edition = sanitizeStr(parsed.edition || "EDITION I", 40).toUpperCase();
-          return {
-            id: slugifyStoryId(parsed.id || title),
-            title,
-            subtitle,
-            length,
-            excerpt,
-            content,
-            atmosphere,
-            image: sanitizeStr(parsed.image || pickDefaultStoryImage(title), 500),
-            edition,
-            sourceFileName: sanitizeStr(fileName, 200),
-            createdAtIso: new Date().toISOString(),
-          };
         }
       } catch {
-        // Fall through to plain text parser
+        // Non-fatal
       }
     }
 
-    const lines = cleanedRawText
-      .replace(/\r\n/g, "\n")
-      .replace(/\r/g, "\n")
-      .split("\n");
+    const rawItems =
+      Array.isArray(req.body?.items) && req.body.items.length > 0
+        ? req.body.items
+        : pending?.items && pending.items.length > 0
+        ? pending.items
+        : parseCompactItems(notes.itemsCompact);
 
-    let title = "";
-    let subtitle = "";
-    let bodyStartIdx = 0;
+    const buyerEmail =
+      sanitizeEmail(req.body?.buyerEmail) ||
+      sanitizeEmail(pending?.buyerEmail) ||
+      sanitizeEmail(notes.buyerEmail) ||
+      sanitizeEmail(finalPayment.email) ||
+      "reader@vsanjana.com";
+    const buyerName =
+      sanitizeStr(req.body?.buyerName, 120) ||
+      pending?.buyerName ||
+      sanitizeStr(notes.buyerName, 120) ||
+      buyerEmail.split("@")[0] ||
+      "Reader";
+    const buyerPhone =
+      sanitizeStr(req.body?.buyerPhone, 20) ||
+      pending?.buyerPhone ||
+      sanitizeStr(notes.buyerPhone, 20) ||
+      sanitizeStr(finalPayment.contact, 20) ||
+      undefined;
+    const shippingAddress =
+      sanitizeStr(req.body?.shippingAddress, 500) ||
+      pending?.shippingAddress ||
+      sanitizeStr(notes.shippingAddress, 500) ||
+      "Address on file";
 
-    // Detect optional Title / Subtitle lines at the very top of the manuscript
-    for (let i = 0; i < Math.min(lines.length, 6); i += 1) {
-      const trimmed = lines[i].trim();
-      if (!trimmed) {
-        if (title) {
-          bodyStartIdx = i + 1;
-          break;
-        }
-        continue;
-      }
+    const recorded = await recordPaidOrderFromRazorpay({
+      razorpayOrderId,
+      razorpayPaymentId,
+      paymentStatus,
+      paymentMethod,
+      items: rawItems.length > 0 ? rawItems : [{ bookId: "dhruv-tara", quantity: 1 }],
+      buyerName,
+      buyerEmail,
+      buyerPhone,
+      shippingAddress,
+      createdAtIso:
+        typeof finalPayment.created_at === "number"
+          ? new Date(finalPayment.created_at * 1000).toISOString()
+          : undefined,
+    });
 
-      if (!title) {
-        if (/^#\s+/.test(trimmed)) {
-          title = trimmed.replace(/^#+\s+/, "").trim();
-          bodyStartIdx = i + 1;
-          continue;
-        }
-        if (/^title\s*:/i.test(trimmed)) {
-          title = trimmed.replace(/^title\s*:/i, "").trim();
-          bodyStartIdx = i + 1;
-          continue;
-        }
-        if (trimmed.length <= 75 && !/[.!?]$/.test(trimmed) && lines.length > 2) {
-          title = trimmed;
-          bodyStartIdx = i + 1;
-          continue;
-        }
-        break;
-      } else if (!subtitle) {
-        if (/^subtitle\s*:/i.test(trimmed)) {
-          subtitle = trimmed.replace(/^subtitle\s*:/i, "").trim();
-          bodyStartIdx = i + 1;
-          continue;
-        }
-        if (/^##\s+/.test(trimmed) || (/^[*_].+[*_]$/.test(trimmed) && trimmed.length <= 120)) {
-          subtitle = trimmed.replace(/^#+\s+/, "").replace(/^[*_]+|[*_]+$/g, "").trim();
-          bodyStartIdx = i + 1;
-          continue;
-        }
-        break;
-      }
-    }
-
-    const remainingBody = lines.slice(bodyStartIdx).join("\n").trim();
-    const content = normalizeStoryContent(remainingBody.length >= 20 ? remainingBody : rawText);
-    const finalTitle = (title || baseFileTitle || "UNTITLED STORY").slice(0, 160).toUpperCase();
-    const firstParagraphs = content
-      .split("\n\n")
-      .filter((p) => p !== "***" && p.trim().length > 0);
-    const excerptCandidate = firstParagraphs.slice(0, 2).join(" ");
-    const excerpt =
-      excerptCandidate.length > 220
-        ? `${excerptCandidate.slice(0, 217).replace(/\s+\S*$/, "")}…`
-        : excerptCandidate || "An intimate micro-narrative crafted for quiet evenings.";
-
-    return {
-      id: slugifyStoryId(finalTitle),
-      title: finalTitle,
-      subtitle: (subtitle || "A Short Story by V Sanjana").slice(0, 240),
-      length: estimateReadLength(content),
-      excerpt: excerpt.slice(0, 600),
-      content,
-      atmosphere: "Atmospheric & Intimate",
-      image: pickDefaultStoryImage(finalTitle),
-      edition: "EDITION I",
-      sourceFileName: sanitizeStr(fileName, 200),
-      createdAtIso: new Date().toISOString(),
-    };
+    return res.json({
+      paid: true,
+      order: recorded.order,
+      razorpayOrderId,
+      razorpayPaymentId,
+      paymentStatus,
+      paymentMethod,
+      emailSent: recorded.emailSent,
+      emailConfigured: recorded.emailConfigured,
+      emailReason: recorded.emailReason,
+      adminNotified: recorded.adminNotified,
+    });
+  } catch (err: any) {
+    console.error("Razorpay finalize-by-order error:", err);
+    return res.status(500).json({
+      paid: false,
+      error: err?.message || "Failed to verify Razorpay order payment status.",
+    });
   }
+});
 
-  app.get("/api/short-stories", (_req, res) => {
-    const sorted = [...storeDb.shortStories].sort(
-      (a, b) => new Date(a.createdAtIso).getTime() - new Date(b.createdAtIso).getTime()
-    );
-    return res.json({ stories: sorted });
-  });
-
-  app.post("/api/admin/short-stories/extract", async (req, res) => {
+app.post("/api/payments/razorpay/sync-statuses", async (req, res) => {
+  try {
     const adminToken = extractBearerToken(req);
     if (!isValidAdminToken(adminToken)) {
       return res.status(401).json({ error: "Valid Admin session token is required." });
     }
 
+    const { keyId, keySecret } = getRazorpayCredentials();
+    if (!keyId || !keySecret) {
+      return res.status(500).json({
+        error: "Razorpay credentials are not configured on the server.",
+      });
+    }
+
+    const authHeader = `Basic ${Buffer.from(`${keyId}:${keySecret}`).toString("base64")}`;
+    const statuses: Record<string, { status: PaymentStatus; method?: string }> = {};
+    let updatedCount = 0;
+    let importedCount = 0;
+    const changedOrders: StoredOrder[] = [];
+
+    const ordersWithPayments = storeDb.orders.filter((o) => Boolean(o.razorpayPaymentId));
+    const uniqueIds = Array.from(
+      new Set(
+        ordersWithPayments
+          .map((o) => o.razorpayPaymentId || "")
+          .filter((id) => id.length > 0 && /^[a-zA-Z0-9_\-]+$/.test(id))
+      )
+    ).slice(0, 50);
+
+    const batchSize = 5;
+    for (let i = 0; i < uniqueIds.length; i += batchSize) {
+      const chunk = uniqueIds.slice(i, i + batchSize);
+      await Promise.all(
+        chunk.map(async (paymentId) => {
+          try {
+            const paymentRes = await fetch(
+              `https://api.razorpay.com/v1/payments/${encodeURIComponent(paymentId)}`,
+              { headers: { Authorization: authHeader } }
+            );
+            if (paymentRes.ok) {
+              const rawPaymentData = await paymentRes.json();
+              const paymentData = await ensureCapturedRazorpayPayment(rawPaymentData, authHeader);
+              const status = normalizeRazorpayPaymentStatus(
+                paymentData.status,
+                paymentData.amount,
+                paymentData.amount_refunded
+              );
+              const method = paymentData.method ? String(paymentData.method) : undefined;
+              statuses[paymentId] = { status, method };
+              recordWebhookPaymentUpdate(
+                paymentId,
+                status,
+                method,
+                paymentData.order_id ? String(paymentData.order_id) : undefined
+              );
+              return;
+            }
+          } catch {
+            // Fall back to webhook cache below
+          }
+
+          const cached = recentWebhookPaymentUpdates.get(paymentId);
+          if (cached) {
+            statuses[paymentId] = {
+              status: normalizeRazorpayPaymentStatus(cached.status),
+              method: cached.method,
+            };
+          }
+        })
+      );
+    }
+
+    for (const order of ordersWithPayments) {
+      const pid = order.razorpayPaymentId;
+      if (!pid || !statuses[pid]) continue;
+      const live = statuses[pid];
+      if (order.paymentStatus !== live.status || (live.method && order.paymentMethod !== live.method)) {
+        order.paymentStatus = live.status;
+        if (live.method) order.paymentMethod = live.method;
+        updatedCount += 1;
+        changedOrders.push(order);
+
+        const matchingActivity = storeDb.activityLogs.find(
+          (r) => r.eventType === "ORDER_PLACED" && r.orderId === order.orderId
+        );
+        if (
+          matchingActivity &&
+          (isGenericPaymentActivityStatus(matchingActivity.status) ||
+            live.status === "refunded" ||
+            live.status === "failed")
+        ) {
+          matchingActivity.status = formatPaymentActivityStatus(
+            live.status,
+            pid,
+            live.method
+          );
+          matchingActivity.syncedToSheet = false;
+        }
+      }
+    }
+
+    let blockedRiskCount = 0;
+    let lastBlockedReason: string | undefined;
+
     try {
-      const fileName = sanitizeStr(req.body?.fileName || "story.txt", 200);
-      const mimeType = sanitizeStr(req.body?.mimeType || "text/plain", 120).toLowerCase();
-      const fileBase64 = typeof req.body?.fileBase64 === "string" ? req.body.fileBase64.trim() : "";
-      const rawTextInput = typeof req.body?.rawText === "string" ? req.body.rawText : "";
-      const ext = path.extname(fileName).toLowerCase();
+      const minEpoch =
+        typeof storeDb.lastClearedAtEpoch === "number"
+          ? storeDb.lastClearedAtEpoch
+          : Math.floor(Date.now() / 1000) - 7200;
+      const listRes = await fetch(
+        `https://api.razorpay.com/v1/payments?count=30`,
+        { headers: { Authorization: authHeader } }
+      );
+      const listJson = await listRes.json().catch(() => ({}));
+      if (listRes.ok) {
+        const allPayments: any[] = Array.isArray(listJson?.items) ? listJson.items : [];
+        const recentPayments = allPayments.filter(
+          (p) => typeof p?.created_at !== "number" || p.created_at >= minEpoch
+        );
 
-      if (!fileBase64 && !rawTextInput.trim()) {
-        return res.status(400).json({ error: "Please upload a story file to extract." });
-      }
+        for (const rawPay of recentPayments) {
+          if (rawPay?.status === "failed" && rawPay?.error_reason === "payment_risk_check_failed") {
+            blockedRiskCount += 1;
+            if (!lastBlockedReason && rawPay?.error_description) {
+              lastBlockedReason = String(rawPay.error_description);
+            }
+          }
+          if (rawPay?.status !== "captured" && rawPay?.status !== "authorized") continue;
+          const pid = String(rawPay.id || "").trim();
+          const rzpOrderId = String(rawPay.order_id || "").trim();
+          if (!pid) continue;
+          const alreadyRecorded = storeDb.orders.some(
+            (o) => o.razorpayPaymentId === pid || (rzpOrderId && o.razorpayOrderId === rzpOrderId)
+          );
+          if (alreadyRecorded) continue;
 
-      if (fileBase64.length > 15_000_000) {
-        return res
-          .status(400)
-          .json({ error: "Uploaded file is too large. Please upload a file under 10 MB." });
-      }
+          const capturedPay = await ensureCapturedRazorpayPayment(rawPay, authHeader);
+          const payStatus = normalizeRazorpayPaymentStatus(
+            capturedPay.status,
+            capturedPay.amount,
+            capturedPay.amount_refunded
+          );
+          const payMethod = capturedPay.method ? String(capturedPay.method) : undefined;
+          statuses[pid] = { status: payStatus, method: payMethod };
 
-      const isPdf = ext === ".pdf" || mimeType === "application/pdf";
-      const isImage =
-        mimeType.startsWith("image/") ||
-        [".png", ".jpg", ".jpeg", ".webp"].includes(ext);
-      const isDocx =
-        ext === ".docx" ||
-        mimeType === "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
-      const isRtf = ext === ".rtf" || mimeType === "application/rtf" || mimeType === "text/rtf";
-      const isHtml = ext === ".html" || ext === ".htm" || mimeType === "text/html";
+          const pending = rzpOrderId ? pendingRazorpayCheckouts.get(rzpOrderId) : undefined;
+          let notes: Record<string, any> =
+            capturedPay?.notes && typeof capturedPay.notes === "object" ? capturedPay.notes : {};
+          if (rzpOrderId && (!notes.buyerEmail || !notes.buyerName)) {
+            try {
+              const ordRes = await fetch(
+                `https://api.razorpay.com/v1/orders/${encodeURIComponent(rzpOrderId)}`,
+                { headers: { Authorization: authHeader } }
+              );
+              if (ordRes.ok) {
+                const ordJson = await ordRes.json().catch(() => ({}));
+                if (ordJson?.notes && typeof ordJson.notes === "object") {
+                  notes = { ...ordJson.notes, ...notes };
+                }
+              }
+            } catch {
+              // Non-fatal
+            }
+          }
 
-      let extractedText = rawTextInput;
+          const parsedItems =
+            pending?.items && pending.items.length > 0
+              ? pending.items
+              : parseCompactItems(notes.itemsCompact);
+          const unitPaise = SERVER_BOOK_CATALOG["dhruv-tara"]?.pricePaise || 19900;
+          const qtyFallback =
+            typeof capturedPay.amount === "number" && capturedPay.amount >= unitPaise
+              ? Math.max(1, Math.min(99, Math.round(capturedPay.amount / unitPaise)))
+              : 1;
+          const resolvedItems =
+            parsedItems.length > 0
+              ? parsedItems
+              : [{ bookId: "dhruv-tara", quantity: qtyFallback }];
 
-      if (!extractedText && fileBase64 && !isPdf && !isImage) {
-        const buffer = Buffer.from(fileBase64, "base64");
-        if (isDocx) {
-          const result = await mammoth.extractRawText({ buffer });
-          extractedText = result.value || "";
-        } else {
-          const decoded = buffer.toString("utf8");
-          if (isRtf) {
-            extractedText = stripRtfFormatting(decoded);
-          } else if (isHtml) {
-            extractedText = stripHtmlFormatting(decoded);
-          } else {
-            extractedText = decoded;
+          const buyerEmail =
+            sanitizeEmail(pending?.buyerEmail) ||
+            sanitizeEmail(notes.buyerEmail) ||
+            sanitizeEmail(capturedPay.email) ||
+            "reader@vsanjana.com";
+          const buyerName =
+            pending?.buyerName ||
+            sanitizeStr(notes.buyerName, 120) ||
+            buyerEmail.split("@")[0] ||
+            "Reader";
+          const buyerPhone =
+            pending?.buyerPhone ||
+            sanitizeStr(notes.buyerPhone, 20) ||
+            sanitizeStr(capturedPay.contact, 20) ||
+            undefined;
+          const shippingAddress =
+            pending?.shippingAddress ||
+            sanitizeStr(notes.shippingAddress, 500) ||
+            "Address on file";
+
+          const recorded = await recordPaidOrderFromRazorpay({
+            razorpayOrderId: rzpOrderId,
+            razorpayPaymentId: pid,
+            paymentStatus: payStatus,
+            paymentMethod: payMethod,
+            items: resolvedItems,
+            buyerName,
+            buyerEmail,
+            buyerPhone,
+            shippingAddress,
+            createdAtIso:
+              typeof capturedPay.created_at === "number"
+                ? new Date(capturedPay.created_at * 1000).toISOString()
+                : undefined,
+            sendEmails: false,
+          });
+          if (recorded.createdNew) {
+            importedCount += 1;
+            changedOrders.push(recorded.order);
           }
         }
       }
+    } catch (reconcileErr: any) {
+      console.warn("Razorpay live payment reconciliation warning:", reconcileErr);
+    }
 
-      const geminiApiKey = (process.env.GEMINI_API_KEY || "").trim();
-
-      if ((isPdf || isImage) && !geminiApiKey) {
-        return res.status(400).json({
-          error:
-            "PDF and image story extraction requires GEMINI_API_KEY in server secrets, or upload a .docx, .txt, or .md file instead.",
-        });
+    if (updatedCount > 0 || importedCount > 0) {
+      saveStore();
+      if (storeDb.sheetWebhookUrl && changedOrders.length > 0) {
+        void pushOrdersToSheetWebhook(changedOrders);
       }
+    }
 
-      const fallbackDraft = extractedText.trim()
-        ? buildDeterministicStoryDraft(extractedText, fileName)
-        : null;
+    return res.json({
+      statuses,
+      updatedCount,
+      importedCount,
+      blockedRiskCount,
+      lastBlockedReason,
+      orders: storeDb.orders,
+      activityLogs: storeDb.activityLogs,
+    });
+  } catch (err: any) {
+    console.error("Razorpay sync-statuses error:", err);
+    return res
+      .status(500)
+      .json({ error: err?.message || "Failed to sync payment statuses from Razorpay." });
+  }
+});
 
-      if (geminiApiKey) {
-        try {
-          const ai = new GoogleGenAI({ apiKey: geminiApiKey });
-          const responseSchema = {
-            type: Type.OBJECT,
-            properties: {
-              title: {
-                type: Type.STRING,
-                description:
-                  "Short story display title in UPPERCASE matching the literary portfolio style (e.g. DRUMSTICK PICKLE, BLUE LINE METRO).",
-              },
-              subtitle: {
-                type: Type.STRING,
-                description:
-                  "An evocative literary subtitle in Title Case (e.g. A Memoir of Kadapa Summer Holidays).",
-              },
-              atmosphere: {
-                type: Type.STRING,
-                description:
-                  "A concise 2-to-3 word atmospheric mood tag (e.g. Spicy & Nostalgic, Rainy & Intimate, Melancholic & Tender).",
-              },
-              excerpt: {
-                type: Type.STRING,
-                description:
-                  "A compelling 1-to-2 sentence literary teaser (max 240 characters) drawn from the story's voice.",
-              },
-              edition: {
-                type: Type.STRING,
-                description: "Edition label in uppercase, defaulting to EDITION I.",
-              },
-              content: {
-                type: Type.STRING,
-                description:
-                  "The COMPLETE story body prose preserved verbatim from the source, formatted into clean paragraphs separated by blank lines (\\n\\n). Use standalone '***' on its own paragraph ONLY for major scene/time breaks. Never summarize, shorten, or omit any part of the story.",
-              },
+// --- Email Transport Status Endpoint ---
+app.get("/api/orders/email-status", (req, res) => {
+  const adminToken = extractBearerToken(req);
+  if (!isValidAdminToken(adminToken)) {
+    return res.status(401).json({ error: "Valid Admin session token is required." });
+  }
+  const cfg = getEmailTransportConfig();
+  return res.json({
+    configured: cfg.configured,
+    provider: cfg.provider,
+    from: cfg.from,
+  });
+});
+
+// --- Short Stories Helpers & Endpoints ---
+const CURATED_STORY_IMAGES = [
+  "https://images.unsplash.com/photo-1519681393784-d120267933ba?auto=format&fit=crop&q=80&w=1000",
+  "https://images.unsplash.com/photo-1518709268805-4e9042af9f23?auto=format&fit=crop&q=80&w=1000",
+  "https://images.unsplash.com/photo-1474932430478-367dbb6832c1?auto=format&fit=crop&q=80&w=1000",
+  "https://images.unsplash.com/photo-1507842217343-583bb7270b66?auto=format&fit=crop&q=80&w=1000",
+];
+
+function slugifyStoryId(title: string, fallback = "story"): string {
+  const base = title
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 64);
+  return base || `${fallback}-${Date.now()}`;
+}
+
+function countWords(text: string): number {
+  return text
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean).length;
+}
+
+function estimateReadLength(text: string): string {
+  const words = countWords(text);
+  const mins = Math.max(1, Math.round(words / 200));
+  return `${mins} MIN READ`;
+}
+
+function stripRtfFormatting(rtf: string): string {
+  return rtf
+    .replace(/\\par[d]?/g, "\n\n")
+    .replace(/\\line/g, "\n")
+    .replace(/\\'([0-9a-fA-F]{2})/g, (_, hex) => String.fromCharCode(parseInt(hex, 16)))
+    .replace(/\{\\\*?[^{}]*\}/g, "")
+    .replace(/\\[a-zA-Z]+-?\d* ?/g, "")
+    .replace(/[{}]/g, "")
+    .trim();
+}
+
+function stripHtmlFormatting(html: string): string {
+  return html
+    .replace(/<style[\s\S]*?<\/style>/gi, " ")
+    .replace(/<script[\s\S]*?<\/script>/gi, " ")
+    .replace(/<\/(p|div|h1|h2|h3|h4|h5|h6|li|blockquote|section|article)>/gi, "\n\n")
+    .replace(/<br\s*\/?>/gi, "\n")
+    .replace(/<hr\s*\/?>/gi, "\n\n***\n\n")
+    .replace(/<[^>]+>/g, "")
+    .replace(/&nbsp;/gi, " ")
+    .replace(/&amp;/gi, "&")
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">")
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&apos;/gi, "'")
+    .trim();
+}
+
+function normalizeStoryContent(raw: string): string {
+  const normalizedNewlines = raw
+    .replace(/^\uFEFF/, "")
+    .replace(/\r\n/g, "\n")
+    .replace(/\r/g, "\n")
+    .trim();
+  if (!normalizedNewlines) return "";
+
+  const rawBlocks = normalizedNewlines.split(/\n{2,}/);
+  const paragraphs: string[] = [];
+
+  for (const block of rawBlocks) {
+    const trimmedBlock = block.trim();
+    if (!trimmedBlock) continue;
+
+    if (/^(\*{3,}|-{3,}|_{3,}|~\s*~\s*~|\*\s+\*\s+\*)$/.test(trimmedBlock)) {
+      paragraphs.push("***");
+      continue;
+    }
+
+    const lines = trimmedBlock
+      .split("\n")
+      .map((l) => l.trim())
+      .filter(Boolean);
+
+    if (lines.length === 1) {
+      const cleanedLine = lines[0].replace(/^#{1,6}\s+/, "").trim();
+      if (cleanedLine) paragraphs.push(cleanedLine);
+    } else {
+      const avgLen = lines.reduce((sum, l) => sum + l.length, 0) / lines.length;
+      const looksLikeHardWrap =
+        lines.length >= 3 &&
+        avgLen >= 52 &&
+        lines.slice(0, -1).every((l) => l.length >= 42 && !/[.!?…"”]$/.test(l));
+
+      if (looksLikeHardWrap) {
+        paragraphs.push(lines.join(" ").replace(/\s+/g, " ").trim());
+      } else {
+        for (const line of lines) {
+          if (/^(\*{3,}|-{3,}|_{3,}|\*\s+\*\s+\*)$/.test(line)) {
+            paragraphs.push("***");
+          } else {
+            const cleaned = line.replace(/^#{1,6}\s+/, "").trim();
+            if (cleaned) paragraphs.push(cleaned);
+          }
+        }
+      }
+    }
+  }
+
+  return paragraphs.join("\n\n").slice(0, 120_000);
+}
+
+function pickDefaultStoryImage(seed: string): string {
+  let hash = 0;
+  for (let i = 0; i < seed.length; i += 1) {
+    hash = (hash * 31 + seed.charCodeAt(i)) >>> 0;
+  }
+  return CURATED_STORY_IMAGES[hash % CURATED_STORY_IMAGES.length];
+}
+
+function buildDeterministicStoryDraft(rawText: string, fileName: string): StoredShortStory {
+  const cleanedRawText = rawText.replace(/^\uFEFF/, "");
+  const baseFileTitle = fileName
+    .replace(/\.[^/.]+$/, "")
+    .replace(/[_\-]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+
+  if (fileName.toLowerCase().endsWith(".json") || cleanedRawText.trim().startsWith("{")) {
+    try {
+      const parsed = JSON.parse(cleanedRawText);
+      if (parsed && typeof parsed === "object" && typeof parsed.content === "string") {
+        const content = normalizeStoryContent(parsed.content);
+        const title = sanitizeStr(parsed.title || baseFileTitle || "UNTITLED STORY", 160).toUpperCase();
+        const subtitle = sanitizeStr(parsed.subtitle || "A Short Story by V Sanjana", 240);
+        const excerpt = sanitizeStr(
+          parsed.excerpt || content.split("\n\n")[0] || title,
+          600
+        );
+        const atmosphere = sanitizeStr(parsed.atmosphere || "Atmospheric & Intimate", 80);
+        const length = sanitizeStr(parsed.length || estimateReadLength(content), 40).toUpperCase();
+        const edition = sanitizeStr(parsed.edition || "EDITION I", 40).toUpperCase();
+        return {
+          id: slugifyStoryId(parsed.id || title),
+          title,
+          subtitle,
+          length,
+          excerpt,
+          content,
+          atmosphere,
+          image: sanitizeStr(parsed.image || pickDefaultStoryImage(title), 500),
+          edition,
+          sourceFileName: sanitizeStr(fileName, 200),
+          createdAtIso: new Date().toISOString(),
+        };
+      }
+    } catch {
+      // Fall through to plain text parser
+    }
+  }
+
+  const lines = cleanedRawText
+    .replace(/\r\n/g, "\n")
+    .replace(/\r/g, "\n")
+    .split("\n");
+
+  let title = "";
+  let subtitle = "";
+  let bodyStartIdx = 0;
+
+  for (let i = 0; i < Math.min(lines.length, 6); i += 1) {
+    const trimmed = lines[i].trim();
+    if (!trimmed) {
+      if (title) {
+        bodyStartIdx = i + 1;
+        break;
+      }
+      continue;
+    }
+
+    if (!title) {
+      if (/^#\s+/.test(trimmed)) {
+        title = trimmed.replace(/^#+\s+/, "").trim();
+        bodyStartIdx = i + 1;
+        continue;
+      }
+      if (/^title\s*:/i.test(trimmed)) {
+        title = trimmed.replace(/^title\s*:/i, "").trim();
+        bodyStartIdx = i + 1;
+        continue;
+      }
+      if (trimmed.length <= 75 && !/[.!?]$/.test(trimmed) && lines.length > 2) {
+        title = trimmed;
+        bodyStartIdx = i + 1;
+        continue;
+      }
+      break;
+    } else if (!subtitle) {
+      if (/^subtitle\s*:/i.test(trimmed)) {
+        subtitle = trimmed.replace(/^subtitle\s*:/i, "").trim();
+        bodyStartIdx = i + 1;
+        continue;
+      }
+      if (/^##\s+/.test(trimmed) || (/^[*_].+[*_]$/.test(trimmed) && trimmed.length <= 120)) {
+        subtitle = trimmed.replace(/^#+\s+/, "").replace(/^[*_]+|[*_]+$/g, "").trim();
+        bodyStartIdx = i + 1;
+        continue;
+      }
+      break;
+    }
+  }
+
+  const remainingBody = lines.slice(bodyStartIdx).join("\n").trim();
+  const content = normalizeStoryContent(remainingBody.length >= 20 ? remainingBody : rawText);
+  const finalTitle = (title || baseFileTitle || "UNTITLED STORY").slice(0, 160).toUpperCase();
+  const firstParagraphs = content
+    .split("\n\n")
+    .filter((p) => p !== "***" && p.trim().length > 0);
+  const excerptCandidate = firstParagraphs.slice(0, 2).join(" ");
+  const excerpt =
+    excerptCandidate.length > 220
+      ? `${excerptCandidate.slice(0, 217).replace(/\s+\S*$/, "")}…`
+      : excerptCandidate || "An intimate micro-narrative crafted for quiet evenings.";
+
+  return {
+    id: slugifyStoryId(finalTitle),
+    title: finalTitle,
+    subtitle: (subtitle || "A Short Story by V Sanjana").slice(0, 240),
+    length: estimateReadLength(content),
+    excerpt: excerpt.slice(0, 600),
+    content,
+    atmosphere: "Atmospheric & Intimate",
+    image: pickDefaultStoryImage(finalTitle),
+    edition: "EDITION I",
+    sourceFileName: sanitizeStr(fileName, 200),
+    createdAtIso: new Date().toISOString(),
+  };
+}
+
+app.get("/api/short-stories", (_req, res) => {
+  const sorted = [...storeDb.shortStories].sort(
+    (a, b) => new Date(a.createdAtIso).getTime() - new Date(b.createdAtIso).getTime()
+  );
+  return res.json({ stories: sorted });
+});
+
+app.post("/api/admin/short-stories/extract", async (req, res) => {
+  const adminToken = extractBearerToken(req);
+  if (!isValidAdminToken(adminToken)) {
+    return res.status(401).json({ error: "Valid Admin session token is required." });
+  }
+
+  try {
+    const fileName = sanitizeStr(req.body?.fileName || "story.txt", 200);
+    const mimeType = sanitizeStr(req.body?.mimeType || "text/plain", 120).toLowerCase();
+    const fileBase64 = typeof req.body?.fileBase64 === "string" ? req.body.fileBase64.trim() : "";
+    const rawTextInput = typeof req.body?.rawText === "string" ? req.body.rawText : "";
+    const ext = path.extname(fileName).toLowerCase();
+
+    if (!fileBase64 && !rawTextInput.trim()) {
+      return res.status(400).json({ error: "Please upload a story file to extract." });
+    }
+
+    if (fileBase64.length > 15_000_000) {
+      return res
+        .status(400)
+        .json({ error: "Uploaded file is too large. Please upload a file under 10 MB." });
+    }
+
+    const isPdf = ext === ".pdf" || mimeType === "application/pdf";
+    const isImage =
+      mimeType.startsWith("image/") ||
+      [".png", ".jpg", ".jpeg", ".webp"].includes(ext);
+    const isDocx =
+      ext === ".docx" ||
+      mimeType === "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+    const isRtf = ext === ".rtf" || mimeType === "application/rtf" || mimeType === "text/rtf";
+    const isHtml = ext === ".html" || ext === ".htm" || mimeType === "text/html";
+
+    let extractedText = rawTextInput;
+
+    if (!extractedText && fileBase64 && !isPdf && !isImage) {
+      const buffer = Buffer.from(fileBase64, "base64");
+      if (isDocx) {
+        const result = await mammoth.extractRawText({ buffer });
+        extractedText = result.value || "";
+      } else {
+        const decoded = buffer.toString("utf8");
+        if (isRtf) {
+          extractedText = stripRtfFormatting(decoded);
+        } else if (isHtml) {
+          extractedText = stripHtmlFormatting(decoded);
+        } else {
+          extractedText = decoded;
+        }
+      }
+    }
+
+    const geminiApiKey = (process.env.GEMINI_API_KEY || "").trim();
+
+    if ((isPdf || isImage) && !geminiApiKey) {
+      return res.status(400).json({
+        error:
+          "PDF and image story extraction requires GEMINI_API_KEY in server secrets, or upload a .docx, .txt, or .md file instead.",
+      });
+    }
+
+    const fallbackDraft = extractedText.trim()
+      ? buildDeterministicStoryDraft(extractedText, fileName)
+      : null;
+
+    if (geminiApiKey) {
+      try {
+        const ai = new GoogleGenAI({ apiKey: geminiApiKey });
+        const responseSchema = {
+          type: Type.OBJECT,
+          properties: {
+            title: {
+              type: Type.STRING,
+              description:
+                "Short story display title in UPPERCASE matching the literary portfolio style (e.g. DRUMSTICK PICKLE, BLUE LINE METRO).",
             },
-            required: ["title", "subtitle", "atmosphere", "excerpt", "edition", "content"],
-          };
+            subtitle: {
+              type: Type.STRING,
+              description:
+                "An evocative literary subtitle in Title Case (e.g. A Memoir of Kadapa Summer Holidays).",
+            },
+            atmosphere: {
+              type: Type.STRING,
+              description:
+                "A concise 2-to-3 word atmospheric mood tag (e.g. Spicy & Nostalgic, Rainy & Intimate, Melancholic & Tender).",
+            },
+            excerpt: {
+              type: Type.STRING,
+              description:
+                "A compelling 1-to-2 sentence literary teaser (max 240 characters) drawn from the story's voice.",
+            },
+            edition: {
+              type: Type.STRING,
+              description: "Edition label in uppercase, defaulting to EDITION I.",
+            },
+            content: {
+              type: Type.STRING,
+              description:
+                "The COMPLETE story body prose preserved verbatim from the source, formatted into clean paragraphs separated by blank lines (\\n\\n). Use standalone '***' on its own paragraph ONLY for major scene/time breaks. Never summarize, shorten, or omit any part of the story.",
+            },
+          },
+          required: ["title", "subtitle", "atmosphere", "excerpt", "edition", "content"],
+        };
 
-          const stylePrompt = `You are formatting a manuscript for V Sanjana's literary Short Stories collection.
+        const stylePrompt = `You are formatting a manuscript for V Sanjana's literary Short Stories collection.
 The existing stories follow this exact editorial style:
 - Example 1: title="DRUMSTICK PICKLE", subtitle="A Memoir of Kadapa Summer Holidays", atmosphere="Spicy & Nostalgic", excerpt="Sometimes love doesn’t need grand confessions. Sometimes, it just needs one spoon of drumstick pickle… to bring it all back."
 - Example 2: title="BLUE LINE METRO", subtitle="A Story of Rain, Glass, and Almost-Touch", atmosphere="Rainy & Intimate", excerpt="Not every connection asks to be named. Some simply ride beside you from one station to the next—warm, quiet, and unforgettable."
@@ -3435,195 +3417,198 @@ Instructions:
 3. Separate every paragraph in "content" with double newlines (\\n\\n). Remove duplicate title/subtitle header lines from the top of "content" once placed in "title"/"subtitle". If there is a scene divider like --- or * * *, represent it as a standalone paragraph "***".
 4. If the file does not explicitly include a subtitle, atmosphere tag, or excerpt, craft tasteful, poetic ones that match the story's exact tone and V Sanjana's literary style.`;
 
-          const parts: any[] = [{ text: stylePrompt }];
-          if (isPdf || isImage) {
-            const safeMime = isPdf
-              ? "application/pdf"
-              : mimeType.startsWith("image/")
-              ? mimeType
-              : "image/jpeg";
-            parts.push({
-              inlineData: {
-                mimeType: safeMime,
-                data: fileBase64,
-              },
-            });
-          } else {
-            parts.push({
-              text: `\n\n--- SOURCE MANUSCRIPT (${fileName}) ---\n${extractedText.slice(0, 110_000)}`,
-            });
-          }
-
-          const response = await ai.models.generateContent({
-            model: "gemini-4-hydrogen",
-            contents: [{ role: "user", parts }],
-            config: {
-              responseMimeType: "application/json",
-              responseSchema,
+        const parts: any[] = [{ text: stylePrompt }];
+        if (isPdf || isImage) {
+          const safeMime = isPdf
+            ? "application/pdf"
+            : mimeType.startsWith("image/")
+            ? mimeType
+            : "image/jpeg";
+          parts.push({
+            inlineData: {
+              mimeType: safeMime,
+              data: fileBase64,
             },
           });
-
-          const parsed = JSON.parse(response.text || "{}");
-          const aiContent = normalizeStoryContent(String(parsed.content || ""));
-          const sourceWords = fallbackDraft ? countWords(fallbackDraft.content) : 0;
-          const aiWords = countWords(aiContent);
-
-          // Guardrail: never allow accidental truncation on text/docx manuscripts
-          const finalContent =
-            fallbackDraft && sourceWords > 40 && aiWords < sourceWords * 0.85
-              ? fallbackDraft.content
-              : aiContent || fallbackDraft?.content || "";
-
-          if (finalContent.length < 20) {
-            throw new Error("Extracted story text was too short. Please check the uploaded file.");
-          }
-
-          const title = sanitizeStr(
-            parsed.title || fallbackDraft?.title || "UNTITLED STORY",
-            160
-          ).toUpperCase();
-          const story: StoredShortStory = {
-            id: slugifyStoryId(title),
-            title,
-            subtitle: sanitizeStr(
-              parsed.subtitle || fallbackDraft?.subtitle || "A Short Story by V Sanjana",
-              240
-            ),
-            length: estimateReadLength(finalContent),
-            excerpt: sanitizeStr(
-              parsed.excerpt || fallbackDraft?.excerpt || finalContent.slice(0, 200),
-              600
-            ),
-            content: finalContent,
-            atmosphere: sanitizeStr(
-              parsed.atmosphere || fallbackDraft?.atmosphere || "Atmospheric & Intimate",
-              80
-            ),
-            image: pickDefaultStoryImage(title),
-            edition: sanitizeStr(parsed.edition || "EDITION I", 40).toUpperCase(),
-            sourceFileName: fileName,
-            createdAtIso: new Date().toISOString(),
-          };
-
-          return res.json({
-            story,
-            extractionMethod: "gemini",
-            wordCount: countWords(finalContent),
-          });
-        } catch (aiErr: any) {
-          console.error("Gemini short story extraction fallback:", aiErr?.message || aiErr);
-          if (!fallbackDraft || fallbackDraft.content.length < 20) {
-            return res.status(500).json({
-              error:
-                aiErr?.message ||
-                "Could not extract story text from this file. Try uploading a .txt, .md, or .docx manuscript.",
-            });
-          }
-          return res.json({
-            story: fallbackDraft,
-            extractionMethod: "local-parser",
-            wordCount: countWords(fallbackDraft.content),
-            warning:
-              "Formatted using local manuscript parser. Review the title, subtitle, and atmosphere before publishing.",
+        } else {
+          parts.push({
+            text: `\n\n--- SOURCE MANUSCRIPT (${fileName}) ---\n${extractedText.slice(0, 110_000)}`,
           });
         }
-      }
 
-      if (!fallbackDraft || fallbackDraft.content.length < 20) {
-        return res.status(400).json({
-          error:
-            "Could not extract enough story text (minimum 20 characters). Please verify the uploaded file.",
+        const response = await ai.models.generateContent({
+          model: "gemini-2.5-flash",
+          contents: [{ role: "user", parts }],
+          config: {
+            responseMimeType: "application/json",
+            responseSchema,
+          },
+        });
+
+        const parsed = JSON.parse(response.text || "{}");
+        const aiContent = normalizeStoryContent(String(parsed.content || ""));
+        const sourceWords = fallbackDraft ? countWords(fallbackDraft.content) : 0;
+        const aiWords = countWords(aiContent);
+
+        const finalContent =
+          fallbackDraft && sourceWords > 40 && aiWords < sourceWords * 0.85
+            ? fallbackDraft.content
+            : aiContent || fallbackDraft?.content || "";
+
+        if (finalContent.length < 20) {
+          throw new Error("Extracted story text was too short. Please check the uploaded file.");
+        }
+
+        const title = sanitizeStr(
+          parsed.title || fallbackDraft?.title || "UNTITLED STORY",
+          160
+        ).toUpperCase();
+        const story: StoredShortStory = {
+          id: slugifyStoryId(title),
+          title,
+          subtitle: sanitizeStr(
+            parsed.subtitle || fallbackDraft?.subtitle || "A Short Story by V Sanjana",
+            240
+          ),
+          length: estimateReadLength(finalContent),
+          excerpt: sanitizeStr(
+            parsed.excerpt || fallbackDraft?.excerpt || finalContent.slice(0, 200),
+            600
+          ),
+          content: finalContent,
+          atmosphere: sanitizeStr(
+            parsed.atmosphere || fallbackDraft?.atmosphere || "Atmospheric & Intimate",
+            80
+          ),
+          image: pickDefaultStoryImage(title),
+          edition: sanitizeStr(parsed.edition || "EDITION I", 40).toUpperCase(),
+          sourceFileName: fileName,
+          createdAtIso: new Date().toISOString(),
+        };
+
+        return res.json({
+          story,
+          extractionMethod: "gemini",
+          wordCount: countWords(finalContent),
+        });
+      } catch (aiErr: any) {
+        console.error("Gemini short story extraction fallback:", aiErr?.message || aiErr);
+        if (!fallbackDraft || fallbackDraft.content.length < 20) {
+          return res.status(500).json({
+            error:
+              aiErr?.message ||
+              "Could not extract story text from this file. Try uploading a .txt, .md, or .docx manuscript.",
+          });
+        }
+        return res.json({
+          story: fallbackDraft,
+          extractionMethod: "local-parser",
+          wordCount: countWords(fallbackDraft.content),
+          warning:
+            "Formatted using local manuscript parser. Review the title, subtitle, and atmosphere before publishing.",
         });
       }
+    }
 
-      return res.json({
-        story: fallbackDraft,
-        extractionMethod: "local-parser",
-        wordCount: countWords(fallbackDraft.content),
-      });
-    } catch (err: any) {
-      console.error("Short story extract error:", err);
-      return res.status(500).json({
-        error: err?.message || "Failed to extract short story from file.",
+    if (!fallbackDraft || fallbackDraft.content.length < 20) {
+      return res.status(400).json({
+        error:
+          "Could not extract enough story text (minimum 20 characters). Please verify the uploaded file.",
       });
     }
-  });
 
-  app.post("/api/admin/short-stories", (req, res) => {
-    const adminToken = extractBearerToken(req);
-    if (!isValidAdminToken(adminToken)) {
-      return res.status(401).json({ error: "Valid Admin session token is required." });
-    }
+    return res.json({
+      story: fallbackDraft,
+      extractionMethod: "local-parser",
+      wordCount: countWords(fallbackDraft.content),
+    });
+  } catch (err: any) {
+    console.error("Short story extract error:", err);
+    return res.status(500).json({
+      error: err?.message || "Failed to extract short story from file.",
+    });
+  }
+});
 
-    const raw = req.body?.story;
-    if (!raw || typeof raw !== "object") {
-      return res.status(400).json({ error: "Short story payload is required." });
-    }
+app.post("/api/admin/short-stories", (req, res) => {
+  const adminToken = extractBearerToken(req);
+  if (!isValidAdminToken(adminToken)) {
+    return res.status(401).json({ error: "Valid Admin session token is required." });
+  }
 
-    const title = sanitizeStr(raw.title, 160).toUpperCase();
-    const subtitle = sanitizeStr(raw.subtitle, 240);
-    const content = normalizeStoryContent(String(raw.content || ""));
+  const raw = req.body?.story;
+  if (!raw || typeof raw !== "object") {
+    return res.status(400).json({ error: "Short story payload is required." });
+  }
 
-    if (!title || content.length < 20) {
-      return res
-        .status(400)
-        .json({ error: "Story title and at least 20 characters of story content are required." });
-    }
+  const title = sanitizeStr(raw.title, 160).toUpperCase();
+  const subtitle = sanitizeStr(raw.subtitle, 240);
+  const content = normalizeStoryContent(String(raw.content || ""));
 
-    const id = slugifyStoryId(raw.id || title);
-    const nowIso = new Date().toISOString();
-    const existingIdx = storeDb.shortStories.findIndex((s) => s.id === id);
+  if (!title || content.length < 20) {
+    return res
+      .status(400)
+      .json({ error: "Story title and at least 20 characters of story content are required." });
+  }
 
-    const story: StoredShortStory = {
-      id,
-      title,
-      subtitle: subtitle || "A Short Story by V Sanjana",
-      length: sanitizeStr(raw.length || estimateReadLength(content), 40).toUpperCase(),
-      excerpt: sanitizeStr(
-        raw.excerpt || content.split("\n\n")[0] || title,
-        600
-      ),
-      content,
-      atmosphere: sanitizeStr(raw.atmosphere || "Atmospheric & Intimate", 80),
-      image: sanitizeStr(raw.image || pickDefaultStoryImage(title), 500),
-      edition: sanitizeStr(raw.edition || "EDITION I", 40).toUpperCase(),
-      sourceFileName: raw.sourceFileName ? sanitizeStr(raw.sourceFileName, 200) : undefined,
-      createdAtIso:
-        existingIdx >= 0
-          ? storeDb.shortStories[existingIdx].createdAtIso
-          : sanitizeStr(raw.createdAtIso, 40) || nowIso,
-      updatedAtIso: nowIso,
-    };
+  const id = slugifyStoryId(raw.id || title);
+  const nowIso = new Date().toISOString();
+  const existingIdx = storeDb.shortStories.findIndex((s) => s.id === id);
 
-    if (existingIdx >= 0) {
-      storeDb.shortStories[existingIdx] = story;
-    } else {
-      storeDb.shortStories.push(story);
-    }
+  const story: StoredShortStory = {
+    id,
+    title,
+    subtitle: subtitle || "A Short Story by V Sanjana",
+    length: sanitizeStr(raw.length || estimateReadLength(content), 40).toUpperCase(),
+    excerpt: sanitizeStr(
+      raw.excerpt || content.split("\n\n")[0] || title,
+      600
+    ),
+    content,
+    atmosphere: sanitizeStr(raw.atmosphere || "Atmospheric & Intimate", 80),
+    image: sanitizeStr(raw.image || pickDefaultStoryImage(title), 500),
+    edition: sanitizeStr(raw.edition || "EDITION I", 40).toUpperCase(),
+    sourceFileName: raw.sourceFileName ? sanitizeStr(raw.sourceFileName, 200) : undefined,
+    createdAtIso:
+      existingIdx >= 0
+        ? storeDb.shortStories[existingIdx].createdAtIso
+        : sanitizeStr(raw.createdAtIso, 40) || nowIso,
+    updatedAtIso: nowIso,
+  };
+
+  if (existingIdx >= 0) {
+    storeDb.shortStories[existingIdx] = story;
+  } else {
+    storeDb.shortStories.push(story);
+  }
+  saveStore();
+
+  return res.json({ story });
+});
+
+app.delete("/api/admin/short-stories/:storyId", (req, res) => {
+  const adminToken = extractBearerToken(req);
+  if (!isValidAdminToken(adminToken)) {
+    return res.status(401).json({ error: "Valid Admin session token is required." });
+  }
+
+  const storyId = sanitizeStr(req.params.storyId, 128);
+  if (!storyId) {
+    return res.status(400).json({ error: "Story ID is required." });
+  }
+
+  const before = storeDb.shortStories.length;
+  storeDb.shortStories = storeDb.shortStories.filter((s) => s.id !== storyId);
+  if (storeDb.shortStories.length !== before) {
     saveStore();
+  }
 
-    return res.json({ story });
-  });
+  return res.json({ deleted: true, storyId });
+});
 
-  app.delete("/api/admin/short-stories/:storyId", (req, res) => {
-    const adminToken = extractBearerToken(req);
-    if (!isValidAdminToken(adminToken)) {
-      return res.status(401).json({ error: "Valid Admin session token is required." });
-    }
-
-    const storyId = sanitizeStr(req.params.storyId, 128);
-    if (!storyId) {
-      return res.status(400).json({ error: "Story ID is required." });
-    }
-
-    const before = storeDb.shortStories.length;
-    storeDb.shortStories = storeDb.shortStories.filter((s) => s.id !== storyId);
-    if (storeDb.shortStories.length !== before) {
-      saveStore();
-    }
-
-    return res.json({ deleted: true, storyId });
-  });
+// --- Local Server Startup (Skipped on Vercel Serverless) ---
+async function startLocalServer() {
+  const PORT = Number(process.env.PORT) || 3000;
 
   if (process.env.NODE_ENV !== "production") {
     const { createServer: createViteServer } = await import("vite");
@@ -3654,4 +3639,8 @@ Instructions:
   process.on("SIGINT", shutdown);
 }
 
-startServer();
+if (!process.env.VERCEL) {
+  void startLocalServer();
+}
+
+export default app;
