@@ -1,0 +1,8 @@
+{
+  "name": "Remix Remix V Sanjana Portfolio",
+  "description": "Ultra-premium editorial portfolio website for author V Sanjana, featuring an immersive Burgundy aesthetic, asymmetric layouts, and modern typography.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

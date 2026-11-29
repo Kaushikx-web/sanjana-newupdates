@@ -1,0 +1,74 @@
+@import "tailwindcss";
+
+@theme {
+  --font-serif: "Cormorant Garamond", serif;
+  --font-sans: "Inter", sans-serif;
+  --font-mono: "JetBrains Mono", monospace;
+  
+  --color-burgundy-950: #1C0809;
+  --color-burgundy-900: #2C0C0E;
+  --color-burgundy-850: #340E11;
+  --color-burgundy-800: #3B1114;
+  --color-burgundy-700: #541D21;
+  --color-burgundy-600: #6B272B;
+  --color-burgundy-500: #88363B;
+  --color-burgundy-400: #A8484E;
+  
+  --color-alabaster: #EFE6D5;
+  --color-rose-cream: #C3B3B1;
+  --color-rose-muted: #8E7A78;
+}
+
+@layer base {
+  body {
+    background-color: #2C0C0E;
+    color: #C3B3B1;
+    font-family: var(--font-sans);
+    overflow-x: hidden;
+  }
+}
+
+/* Custom Scrollbar */
+::-webkit-scrollbar {
+  width: 6px;
+}
+::-webkit-scrollbar-track {
+  background: #1C0809;
+}
+::-webkit-scrollbar-thumb {
+  background: #541D21;
+  border-radius: 3px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: #6B272B;
+}
+
+/* Custom Selection */
+::selection {
+  background-color: #541D21;
+  color: #EFE6D5;
+}
+
+/* Marquee infinite scroll keyframes */
+@keyframes marquee {
+  0% { transform: translateX(0%); }
+  100% { transform: translateX(-50%); }
+}
+
+.animate-marquee {
+  display: flex;
+  width: max-content;
+  animation: marquee 30s linear infinite;
+}
+
+.animate-marquee-reverse {
+  display: flex;
+  width: max-content;
+  animation: marquee 30s linear infinite reverse;
+}
+
+/* Micro smooth transitions */
+.transition-editorial {
+  transition: all 0.6s cubic-bezier(0.16, 1, 0.3, 1);
+}
+

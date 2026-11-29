@@ -1,0 +1,500 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Authenticated reader account profile storing contact details (PII restricted to owner and admin).",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID matching the document ID."
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "Reader display name."
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "minLength": 3,
+          "maxLength": 200,
+          "description": "Reader verified email address."
+        },
+        "phone": {
+          "type": "string",
+          "maxLength": 20,
+          "description": "Optional reader mobile number."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server last update timestamp."
+        }
+      },
+      "required": ["uid", "name", "email", "createdAt", "updatedAt"]
+    },
+    "CartItemDoc": {
+      "title": "CartItemDoc",
+      "description": "Individual book edition stored in a reader's persistent cart subcollection.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Owner Firebase Auth UID."
+        },
+        "bookId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Catalog book identifier matching document ID."
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "Book title."
+        },
+        "subtitle": {
+          "type": "string",
+          "maxLength": 200,
+          "description": "Book subtitle."
+        },
+        "priceCents": {
+          "type": "number",
+          "description": "Unit price in paise."
+        },
+        "quantity": {
+          "type": "number",
+          "description": "Quantity between 1 and 99."
+        },
+        "coverImage": {
+          "type": "string",
+          "maxLength": 500,
+          "description": "Cover artwork URL."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last cart update."
+        }
+      },
+      "required": ["userId", "bookId", "title", "priceCents", "quantity", "coverImage", "updatedAt"]
+    },
+    "OrderRecord": {
+      "title": "OrderRecord",
+      "description": "Confirmed customer book order containing payment references, shipping details, and fulfillment status.",
+      "type": "object",
+      "properties": {
+        "orderId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Order identifier matching document ID."
+        },
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Owner Firebase Auth UID."
+        },
+        "buyerName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "Customer full name."
+        },
+        "buyerEmail": {
+          "type": "string",
+          "format": "email",
+          "minLength": 3,
+          "maxLength": 200,
+          "description": "Customer email address."
+        },
+        "buyerPhone": {
+          "type": "string",
+          "maxLength": 20,
+          "description": "Optional customer phone number."
+        },
+        "shippingAddress": {
+          "type": "string",
+          "minLength": 5,
+          "maxLength": 500,
+          "description": "Complete delivery address."
+        },
+        "bookSummary": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 300,
+          "description": "Human-readable summary of books ordered."
+        },
+        "totalItems": {
+          "type": "number",
+          "description": "Total copies ordered (1-99)."
+        },
+        "totalCents": {
+          "type": "number",
+          "description": "Total order amount in paise."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["confirmed"],
+          "description": "Base order confirmation state."
+        },
+        "paymentProvider": {
+          "type": "string",
+          "enum": ["razorpay"],
+          "description": "Payment gateway identifier."
+        },
+        "razorpayOrderId": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "Razorpay order ID."
+        },
+        "razorpayPaymentId": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "Razorpay payment ID."
+        },
+        "paymentStatus": {
+          "type": "string",
+          "enum": ["paid", "authorized", "captured", "refunded", "failed"],
+          "description": "Verified Razorpay payment status."
+        },
+        "paymentMethod": {
+          "type": "string",
+          "maxLength": 32,
+          "description": "Payment method (upi, card, netbanking, wallet)."
+        },
+        "fulfillmentStatus": {
+          "type": "string",
+          "enum": ["CONFIRMED", "PACKED", "SHIPPED", "OUT FOR DELIVERY", "DELIVERED", "CANCELLED"],
+          "description": "Order shipping and fulfillment stage."
+        },
+        "statusNote": {
+          "type": "string",
+          "maxLength": 300,
+          "description": "Optional tracking number or delivery note."
+        },
+        "lastEmailedStatus": {
+          "type": "string",
+          "maxLength": 60,
+          "description": "Last fulfillment status emailed to customer."
+        },
+        "lastEmailedAtIso": {
+          "type": "string",
+          "maxLength": 40,
+          "description": "ISO timestamp when customer status email was sent."
+        },
+        "adminNotifiedEmail": {
+          "type": "string",
+          "maxLength": 200,
+          "description": "Owner email that received paid order details."
+        },
+        "adminNotifiedAtIso": {
+          "type": "string",
+          "maxLength": 40,
+          "description": "ISO timestamp when owner alert email was sent."
+        },
+        "createdAtIso": {
+          "type": "string",
+          "maxLength": 40,
+          "description": "ISO string of order placement time."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Immutable server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of latest update."
+        }
+      },
+      "required": [
+        "orderId",
+        "userId",
+        "buyerName",
+        "buyerEmail",
+        "shippingAddress",
+        "bookSummary",
+        "totalItems",
+        "totalCents",
+        "status",
+        "fulfillmentStatus",
+        "createdAtIso",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ActivityLogRecord": {
+      "title": "ActivityLogRecord",
+      "description": "Storefront cart and order activity record for admin reporting.",
+      "type": "object",
+      "properties": {
+        "activityId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Activity document ID."
+        },
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Authenticated user UID."
+        },
+        "eventType": {
+          "type": "string",
+          "enum": ["USER_LOGIN", "ADD_TO_CART", "UPDATE_CART", "REMOVE_FROM_CART", "ORDER_PLACED"],
+          "description": "Event category."
+        },
+        "userName": {
+          "type": "string",
+          "maxLength": 120,
+          "description": "User display name."
+        },
+        "userEmail": {
+          "type": "string",
+          "maxLength": 200,
+          "description": "User email."
+        },
+        "bookTitle": {
+          "type": "string",
+          "maxLength": 120,
+          "description": "Associated book title."
+        },
+        "quantity": {
+          "type": "number",
+          "description": "Quantity involved (0-99)."
+        },
+        "originalPrice": {
+          "type": "string",
+          "maxLength": 32,
+          "description": "List price display string."
+        },
+        "discountedPrice": {
+          "type": "string",
+          "maxLength": 32,
+          "description": "Offer price display string."
+        },
+        "totalAmount": {
+          "type": "string",
+          "maxLength": 32,
+          "description": "Total amount display string."
+        },
+        "shippingAddress": {
+          "type": "string",
+          "maxLength": 500,
+          "description": "Shipping address for order events."
+        },
+        "orderId": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "Linked order ID if applicable."
+        },
+        "status": {
+          "type": "string",
+          "maxLength": 60,
+          "description": "Event status summary."
+        },
+        "syncedToSheet": {
+          "type": "boolean",
+          "description": "Whether synced to Google Sheet."
+        },
+        "createdAtIso": {
+          "type": "string",
+          "maxLength": 40,
+          "description": "ISO timestamp string."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Immutable server timestamp."
+        }
+      },
+      "required": [
+        "activityId",
+        "userId",
+        "eventType",
+        "userName",
+        "userEmail",
+        "bookTitle",
+        "quantity",
+        "originalPrice",
+        "discountedPrice",
+        "totalAmount",
+        "shippingAddress",
+        "orderId",
+        "status",
+        "syncedToSheet",
+        "createdAtIso",
+        "createdAt"
+      ]
+    },
+    "AdminRole": {
+      "title": "AdminRole",
+      "description": "Trusted administrator membership document managed strictly by the bootstrapped store owner.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Admin Firebase Auth UID."
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "minLength": 3,
+          "maxLength": 200,
+          "description": "Admin verified email."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when admin access was granted."
+        }
+      },
+      "required": ["uid", "email", "createdAt"]
+    },
+    "ShortStoryRecord": {
+      "title": "ShortStoryRecord",
+      "description": "Public literary short story published exclusively by the store admin.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Unique story slug matching the document ID."
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160,
+          "description": "Display title of the short story."
+        },
+        "subtitle": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 240,
+          "description": "Poetic subtitle displayed under the title."
+        },
+        "length": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40,
+          "description": "Estimated reading time badge (e.g. 5 MIN READ)."
+        },
+        "excerpt": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 600,
+          "description": "Short evocative teaser displayed on the story card and title page."
+        },
+        "content": {
+          "type": "string",
+          "minLength": 20,
+          "maxLength": 120000,
+          "description": "Full formatted story prose separated by blank lines and optional *** scene breaks."
+        },
+        "atmosphere": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80,
+          "description": "Mood or atmosphere tag (e.g. Spicy & Nostalgic)."
+        },
+        "image": {
+          "type": "string",
+          "maxLength": 500,
+          "description": "Atmospheric cover/accent image URL."
+        },
+        "edition": {
+          "type": "string",
+          "maxLength": 40,
+          "description": "Edition label shown on card and 3D book cover (e.g. EDITION I)."
+        },
+        "sourceFileName": {
+          "type": "string",
+          "maxLength": 200,
+          "description": "Original filename uploaded by the admin."
+        },
+        "createdAtIso": {
+          "type": "string",
+          "maxLength": 40,
+          "description": "ISO string of story publication time."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Immutable server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of latest update."
+        }
+      },
+      "required": [
+        "id",
+        "title",
+        "subtitle",
+        "length",
+        "excerpt",
+        "content",
+        "atmosphere",
+        "image",
+        "createdAtIso",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private reader profile documents accessible only to the owning user or verified store admin."
+    },
+    "/users/{userId}/cart/{bookId}": {
+      "schema": { "$ref": "#/entities/CartItemDoc" },
+      "description": "Per-user persistent book cart subcollection gated by parent user document existence."
+    },
+    "/orders/{orderId}": {
+      "schema": { "$ref": "#/entities/OrderRecord" },
+      "description": "Verified customer book orders readable by owning customer or store admin, updatable only by store admin."
+    },
+    "/activityLogs/{activityId}": {
+      "schema": { "$ref": "#/entities/ActivityLogRecord" },
+      "description": "Storefront cart and order events readable by owning user or store admin."
+    },
+    "/admins/{adminUid}": {
+      "schema": { "$ref": "#/entities/AdminRole" },
+      "description": "Trusted admin role documents writable solely by the bootstrapped store owner."
+    },
+    "/shortStories/{storyId}": {
+      "schema": { "$ref": "#/entities/ShortStoryRecord" },
+      "description": "Publicly readable literary short stories published and managed strictly by the verified admin."
+    }
+  }
+}

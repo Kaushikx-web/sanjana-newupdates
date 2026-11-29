@@ -1,0 +1,456 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Pillar 1 / Global Safety Net: Default-deny catch-all
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Reusable Global Primitives ---
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isBootstrappedAdmin() {
+      return isVerifiedUser() && request.auth.token.email == 'diyavunnam@gmail.com';
+    }
+
+    function isAdmin() {
+      return isBootstrappedAdmin() ||
+        (isVerifiedUser() && exists(/databases/$(database)/documents/admins/$(request.auth.uid)));
+    }
+
+    function isOwner(userId) {
+      return isVerifiedUser() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    // --- Validation Blueprints (Anti-Update-Gap) ---
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll(['uid', 'name', 'email', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['uid', 'name', 'email', 'phone', 'createdAt', 'updatedAt']) &&
+        data.uid is string && data.uid == userId && isValidId(data.uid) &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 120 &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 200 &&
+        (!('phone' in data) || (data.phone is string && data.phone.size() <= 20)) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidCartItem(data, userId, bookId) {
+      return data.keys().hasAll(['userId', 'bookId', 'title', 'priceCents', 'quantity', 'coverImage', 'updatedAt']) &&
+        data.keys().hasOnly(['userId', 'bookId', 'title', 'subtitle', 'priceCents', 'quantity', 'coverImage', 'updatedAt']) &&
+        data.userId is string && data.userId == userId && isValidId(data.userId) &&
+        data.bookId is string && data.bookId == bookId && data.bookId.size() <= 64 && isValidId(data.bookId) &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 120 &&
+        (!('subtitle' in data) || (data.subtitle is string && data.subtitle.size() <= 200)) &&
+        data.priceCents is number && data.priceCents >= 0 && data.priceCents <= 10000000 &&
+        data.quantity is number && data.quantity >= 1 && data.quantity <= 99 &&
+        data.coverImage is string && data.coverImage.size() <= 500 &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidFulfillmentStatus(val) {
+      return val is string && val in [
+        'CONFIRMED',
+        'PACKED',
+        'SHIPPED',
+        'OUT FOR DELIVERY',
+        'DELIVERED',
+        'CANCELLED'
+      ];
+    }
+
+    function isValidPaymentStatus(val) {
+      return val is string && val in ['paid', 'authorized', 'captured', 'refunded', 'failed'];
+    }
+
+    function isValidOrderRecord(data, orderId) {
+      return data.keys().hasAll([
+          'orderId',
+          'userId',
+          'buyerName',
+          'buyerEmail',
+          'shippingAddress',
+          'bookSummary',
+          'totalItems',
+          'totalCents',
+          'status',
+          'fulfillmentStatus',
+          'createdAtIso',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'orderId',
+          'userId',
+          'buyerName',
+          'buyerEmail',
+          'buyerPhone',
+          'shippingAddress',
+          'bookSummary',
+          'totalItems',
+          'totalCents',
+          'status',
+          'paymentProvider',
+          'razorpayOrderId',
+          'razorpayPaymentId',
+          'paymentStatus',
+          'paymentMethod',
+          'fulfillmentStatus',
+          'statusNote',
+          'lastEmailedStatus',
+          'lastEmailedAtIso',
+          'adminNotifiedEmail',
+          'adminNotifiedAtIso',
+          'createdAtIso',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.orderId is string && data.orderId == orderId &&
+        data.userId is string && isValidId(data.userId) &&
+        data.buyerName is string && data.buyerName.size() >= 1 && data.buyerName.size() <= 120 &&
+        data.buyerEmail is string && data.buyerEmail.size() >= 3 && data.buyerEmail.size() <= 200 &&
+        (!('buyerPhone' in data) || (data.buyerPhone is string && data.buyerPhone.size() <= 20)) &&
+        data.shippingAddress is string && data.shippingAddress.size() >= 5 && data.shippingAddress.size() <= 500 &&
+        data.bookSummary is string && data.bookSummary.size() >= 1 && data.bookSummary.size() <= 300 &&
+        data.totalItems is number && data.totalItems >= 1 && data.totalItems <= 99 &&
+        data.totalCents is number && data.totalCents >= 0 && data.totalCents <= 100000000 &&
+        data.status is string && data.status == 'confirmed' &&
+        (!('paymentProvider' in data) || (data.paymentProvider is string && data.paymentProvider == 'razorpay')) &&
+        (!('razorpayOrderId' in data) || (data.razorpayOrderId is string && data.razorpayOrderId.size() <= 128)) &&
+        (!('razorpayPaymentId' in data) || (data.razorpayPaymentId is string && data.razorpayPaymentId.size() <= 128)) &&
+        (!('paymentStatus' in data) || isValidPaymentStatus(data.paymentStatus)) &&
+        (!('paymentMethod' in data) || (data.paymentMethod is string && data.paymentMethod.size() <= 32)) &&
+        isValidFulfillmentStatus(data.fulfillmentStatus) &&
+        (!('statusNote' in data) || (data.statusNote is string && data.statusNote.size() <= 300)) &&
+        (!('lastEmailedStatus' in data) || (data.lastEmailedStatus is string && data.lastEmailedStatus.size() <= 60)) &&
+        (!('lastEmailedAtIso' in data) || (data.lastEmailedAtIso is string && data.lastEmailedAtIso.size() <= 40)) &&
+        (!('adminNotifiedEmail' in data) || (data.adminNotifiedEmail is string && data.adminNotifiedEmail.size() <= 200)) &&
+        (!('adminNotifiedAtIso' in data) || (data.adminNotifiedAtIso is string && data.adminNotifiedAtIso.size() <= 40)) &&
+        data.createdAtIso is string && data.createdAtIso.size() <= 40 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidActivityLog(data, activityId) {
+      return data.keys().hasAll([
+          'activityId',
+          'userId',
+          'eventType',
+          'userName',
+          'userEmail',
+          'bookTitle',
+          'quantity',
+          'originalPrice',
+          'discountedPrice',
+          'totalAmount',
+          'shippingAddress',
+          'orderId',
+          'status',
+          'syncedToSheet',
+          'createdAtIso',
+          'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'activityId',
+          'userId',
+          'eventType',
+          'userName',
+          'userEmail',
+          'bookTitle',
+          'quantity',
+          'originalPrice',
+          'discountedPrice',
+          'totalAmount',
+          'shippingAddress',
+          'orderId',
+          'status',
+          'syncedToSheet',
+          'createdAtIso',
+          'createdAt'
+        ]) &&
+        data.activityId is string && data.activityId == activityId && isValidId(data.activityId) &&
+        data.userId is string && isValidId(data.userId) &&
+        data.eventType is string && data.eventType in [
+          'USER_LOGIN',
+          'ADD_TO_CART',
+          'UPDATE_CART',
+          'REMOVE_FROM_CART',
+          'ORDER_PLACED'
+        ] &&
+        data.userName is string && data.userName.size() <= 120 &&
+        data.userEmail is string && data.userEmail.size() <= 200 &&
+        data.bookTitle is string && data.bookTitle.size() <= 120 &&
+        data.quantity is number && data.quantity >= 0 && data.quantity <= 99 &&
+        data.originalPrice is string && data.originalPrice.size() <= 32 &&
+        data.discountedPrice is string && data.discountedPrice.size() <= 32 &&
+        data.totalAmount is string && data.totalAmount.size() <= 32 &&
+        data.shippingAddress is string && data.shippingAddress.size() <= 500 &&
+        data.orderId is string && data.orderId.size() <= 128 &&
+        data.status is string && data.status.size() <= 60 &&
+        data.syncedToSheet is bool &&
+        data.createdAtIso is string && data.createdAtIso.size() <= 40 &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidAdminRole(data, adminUid) {
+      return data.keys().hasAll(['uid', 'email', 'createdAt']) &&
+        data.keys().hasOnly(['uid', 'email', 'createdAt']) &&
+        data.uid is string && data.uid == adminUid && isValidId(data.uid) &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 200 &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidShortStory(data, storyId) {
+      return data.keys().hasAll([
+          'id',
+          'title',
+          'subtitle',
+          'length',
+          'excerpt',
+          'content',
+          'atmosphere',
+          'image',
+          'createdAtIso',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id',
+          'title',
+          'subtitle',
+          'length',
+          'excerpt',
+          'content',
+          'atmosphere',
+          'image',
+          'edition',
+          'sourceFileName',
+          'createdAtIso',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.id is string && data.id == storyId && isValidId(data.id) &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 160 &&
+        data.subtitle is string && data.subtitle.size() >= 1 && data.subtitle.size() <= 240 &&
+        data.length is string && data.length.size() >= 1 && data.length.size() <= 40 &&
+        data.excerpt is string && data.excerpt.size() >= 1 && data.excerpt.size() <= 600 &&
+        data.content is string && data.content.size() >= 20 && data.content.size() <= 120000 &&
+        data.atmosphere is string && data.atmosphere.size() >= 1 && data.atmosphere.size() <= 80 &&
+        data.image is string && data.image.size() <= 500 &&
+        (!('edition' in data) || (data.edition is string && data.edition.size() <= 40)) &&
+        (!('sourceFileName' in data) || (data.sourceFileName is string && data.sourceFileName.size() <= 200)) &&
+        data.createdAtIso is string && data.createdAtIso.size() <= 40 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function preservesOrInitializesCreatedAt() {
+      return (('createdAt' in existing()) && (existing().createdAt is timestamp) && incoming().createdAt == existing().createdAt) ||
+        ((!('createdAt' in existing()) || !(existing().createdAt is timestamp)) && incoming().createdAt == request.time);
+    }
+
+    // --- /users/{userId} (PII Isolated to Owner or Admin) ---
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isBootstrappedAdmin() || (isVerifiedUser() && resource.data.uid == request.auth.uid);
+      allow create: if isVerifiedUser() &&
+        isValidId(userId) &&
+        isValidUserProfile(incoming(), userId) &&
+        isOwner(userId) &&
+        incoming().uid == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser() &&
+        isValidId(userId) &&
+        isValidUserProfile(incoming(), userId) &&
+        incoming().updatedAt == request.time &&
+        (
+          (
+            isOwner(userId) &&
+            isValidUserProfile(existing(), userId) &&
+            incoming().uid == existing().uid &&
+            incoming().createdAt == existing().createdAt &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['name', 'email', 'phone', 'updatedAt'])
+          ) ||
+          (
+            isOwner(userId) &&
+            !isValidUserProfile(existing(), userId) &&
+            incoming().uid == request.auth.uid &&
+            preservesOrInitializesCreatedAt()
+          ) ||
+          (
+            isAdmin() &&
+            preservesOrInitializesCreatedAt()
+          )
+        );
+      allow delete: if false;
+
+      // --- /users/{userId}/cart/{bookId} (Master Gate on parent /users/{userId}) ---
+      match /cart/{bookId} {
+        allow get: if isValidId(userId) && isValidId(bookId) && isOwner(userId);
+        allow list: if isOwner(userId) && resource.data.userId == request.auth.uid;
+        allow create: if isVerifiedUser() &&
+          isValidId(userId) &&
+          isValidId(bookId) &&
+          isValidCartItem(incoming(), userId, bookId) &&
+          isOwner(userId) &&
+          incoming().userId == request.auth.uid &&
+          incoming().updatedAt == request.time &&
+          exists(/databases/$(database)/documents/users/$(userId));
+        allow update: if isVerifiedUser() &&
+          isValidId(userId) &&
+          isValidId(bookId) &&
+          isValidCartItem(incoming(), userId, bookId) &&
+          isOwner(userId) &&
+          incoming().updatedAt == request.time &&
+          (
+            (
+              isValidCartItem(existing(), userId, bookId) &&
+              incoming().userId == existing().userId &&
+              incoming().bookId == existing().bookId &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['title', 'subtitle', 'priceCents', 'quantity', 'coverImage', 'updatedAt'])
+            ) ||
+            (
+              !isValidCartItem(existing(), userId, bookId) &&
+              incoming().userId == request.auth.uid &&
+              incoming().bookId == bookId
+            )
+          ) &&
+          exists(/databases/$(database)/documents/users/$(userId));
+        allow delete: if isValidId(userId) &&
+          isValidId(bookId) &&
+          isOwner(userId) &&
+          exists(/databases/$(database)/documents/users/$(userId));
+      }
+    }
+
+    // --- /orders/{orderId} ---
+    match /orders/{orderId} {
+      allow get: if isValidId(orderId) &&
+        (
+          isAdmin() ||
+          (
+            isVerifiedUser() &&
+            (
+              resource == null ||
+              existing().userId == request.auth.uid ||
+              existing().buyerEmail == request.auth.token.email
+            )
+          )
+        );
+      allow list: if isBootstrappedAdmin() ||
+        (
+          isVerifiedUser() &&
+          (
+            resource.data.userId == request.auth.uid ||
+            resource.data.buyerEmail == request.auth.token.email
+          )
+        );
+      allow create: if isVerifiedUser() &&
+        isValidId(orderId) &&
+        isValidOrderRecord(incoming(), orderId) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        (
+          (incoming().userId == request.auth.uid && incoming().fulfillmentStatus == 'CONFIRMED') ||
+          isAdmin()
+        );
+      allow update: if isVerifiedUser() &&
+        isValidId(orderId) &&
+        isAdmin() &&
+        isValidOrderRecord(incoming(), orderId) &&
+        incoming().updatedAt == request.time &&
+        preservesOrInitializesCreatedAt() &&
+        (!('orderId' in existing()) || incoming().orderId == existing().orderId) &&
+        (!('userId' in existing()) || incoming().userId == existing().userId) &&
+        (
+          !('fulfillmentStatus' in existing()) ||
+          !('createdAt' in existing()) ||
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'fulfillmentStatus',
+            'statusNote',
+            'paymentStatus',
+            'paymentMethod',
+            'lastEmailedStatus',
+            'lastEmailedAtIso',
+            'adminNotifiedEmail',
+            'adminNotifiedAtIso',
+            'updatedAt'
+          ])
+        );
+      allow delete: if isVerifiedUser() && isValidId(orderId) && isAdmin();
+    }
+
+    // --- /activityLogs/{activityId} ---
+    match /activityLogs/{activityId} {
+      allow get: if isValidId(activityId) &&
+        (isAdmin() || (isVerifiedUser() && (resource == null || existing().userId == request.auth.uid)));
+      allow list: if isBootstrappedAdmin() ||
+        (isVerifiedUser() && resource.data.userId == request.auth.uid);
+      allow create: if isVerifiedUser() &&
+        isValidId(activityId) &&
+        isValidActivityLog(incoming(), activityId) &&
+        incoming().createdAt == request.time &&
+        (incoming().userId == request.auth.uid || isAdmin());
+      allow update: if isVerifiedUser() &&
+        isValidId(activityId) &&
+        isValidActivityLog(incoming(), activityId) &&
+        incoming().activityId == existing().activityId &&
+        incoming().userId == existing().userId &&
+        incoming().createdAt == existing().createdAt &&
+        isAdmin() &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['status', 'syncedToSheet']);
+      allow delete: if isVerifiedUser() && isValidId(activityId) && isAdmin();
+    }
+
+    // --- /admins/{adminUid} ---
+    match /admins/{adminUid} {
+      allow get: if isValidId(adminUid) && (isOwner(adminUid) || isAdmin());
+      allow list: if isBootstrappedAdmin();
+      allow create: if isBootstrappedAdmin() &&
+        isValidId(adminUid) &&
+        isValidAdminRole(incoming(), adminUid) &&
+        incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if isBootstrappedAdmin() && isValidId(adminUid);
+    }
+
+    // --- /shortStories/{storyId} (Publicly Readable Literary Stories; Admin-Only Writes) ---
+    match /shortStories/{storyId} {
+      allow get: if isValidId(storyId);
+      allow list: if true;
+      allow create: if isVerifiedUser() &&
+        isValidId(storyId) &&
+        isAdmin() &&
+        isValidShortStory(incoming(), storyId) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser() &&
+        isValidId(storyId) &&
+        isAdmin() &&
+        isValidShortStory(incoming(), storyId) &&
+        incoming().updatedAt == request.time &&
+        preservesOrInitializesCreatedAt() &&
+        (!('id' in existing()) || incoming().id == existing().id);
+      allow delete: if isVerifiedUser() && isValidId(storyId) && isAdmin();
+    }
+  }
+}
